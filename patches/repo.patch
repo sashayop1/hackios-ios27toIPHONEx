@@ -1,0 +1,308 @@
+diff --git a/darwin/tools/aea.py b/darwin/tools/aea.py
+index d743773..1b91a80 100755
+--- a/darwin/tools/aea.py
++++ b/darwin/tools/aea.py
+@@ -34,6 +34,9 @@ import urllib.error
+ import urllib.parse
+ import urllib.request
+ import zlib
++import ssl
++
++SSL_CTX = ssl._create_unverified_context()
+ 
+ from cryptography.hazmat.primitives import serialization
+ from cryptography.hazmat.primitives.asymmetric import ec
+@@ -51,7 +54,7 @@ class Source:
+         self.url = where if where.startswith(('http://', 'https://')) else None
+         if self.url:
+             request = urllib.request.Request(self.url, method='HEAD')
+-            with urllib.request.urlopen(request, timeout=120) as response:
++            with urllib.request.urlopen(request, timeout=120, context=SSL_CTX) as response:
+                 self.size = int(response.headers['Content-Length'])
+         else:
+             self.file = open(where, 'rb')
+@@ -61,7 +64,7 @@ class Source:
+         """a file-like object reading START..END (inclusive)"""
+         if self.url:
+             request = urllib.request.Request(self.url, headers={'Range': f'bytes={start}-{end}'})
+-            return urllib.request.urlopen(request, timeout=120)
++            return urllib.request.urlopen(request, timeout=120, context=SSL_CTX)
+         self.file.seek(start)
+         return _Limited(self.file, end + 1 - start)
+ 
+@@ -245,7 +248,8 @@ def symmetric_key(meta):
+     url = meta.get('com.apple.wkms.fcs-key-url', b'').decode(errors='replace')
+     if urllib.parse.urlsplit(url).scheme != 'https':
+         sys.exit(f'aea: the key URL is not https://: {url!r}')
+-    with urllib.request.build_opener(HttpsOnly).open(url, timeout=60) as response:
++    https_handler = urllib.request.HTTPSHandler(context=SSL_CTX)
++    with urllib.request.build_opener(HttpsOnly, https_handler).open(url, timeout=60) as response:
+         private_key = serialization.load_pem_private_key(response.read(), None)
+     wrapped = json.loads(meta['com.apple.wkms.fcs-response'])
+     return hpke_open(private_key, base64.b64decode(wrapped['enc-request']), base64.b64decode(wrapped['wrapped-key']))
+@@ -282,7 +286,14 @@ def open_archive(source, name):
+ 
+ 
+ def lzfse():
+-    path = os.environ.get('LZFSE_LIB') or ctypes.util.find_library('lzfse')
++    path = os.environ.get('LZFSE_LIB')
++    if not path:
++        for cand in ('/usr/local/lib/liblzfse.dylib', '/opt/homebrew/lib/liblzfse.dylib'):
++            if os.path.exists(cand):
++                path = cand
++                break
++        else:
++            path = ctypes.util.find_library('lzfse')
+     if not path:
+         sys.exit('aea: no LZFSE library (Ubuntu: apt install liblzfse1; or LZFSE_LIB=PATH)')
+     lib = ctypes.CDLL(path)
+diff --git a/darwin/userland/env.sh b/darwin/userland/env.sh
+index b64a50a..2da17cb 100644
+--- a/darwin/userland/env.sh
++++ b/darwin/userland/env.sh
+@@ -48,7 +48,7 @@ if [ -x "$DARWIN_LD" ]; then
+ else
+ 	echo "no ld64 at $DARWIN_LD (theos' toolchain, or DARWIN_LD=FILE): ours are linked by ld64.lld, as arm64" >&2
+ 	# (+pauth: for the assembler, the PAC instructions some of ours write by hand, which pacstrip then rewrites)
+-	DYN="xnu-clang -arch arm64 -Xclang -target-feature -Xclang +pauth -isysroot $SDK -O1 -mios-version-min=16.0 -Wl,-fixup_chains"
++	DYN="xnu-clang -arch arm64 -Xclang -target-feature -Xclang +pauth -isysroot $SDK -I$IOS_REPO/../sdk_fix -O1 -mios-version-min=16.0 -Wl,-fixup_chains"
+ 	DARWIN_LLD=1
+ fi
+ export IOS OBJ BOARD LDID US SDK
+diff --git a/init/init.c b/init/init.c
+index 5e5bf7b..25d8700 100644
+--- a/init/init.c
++++ b/init/init.c
+@@ -1028,7 +1028,7 @@ static int host_rtc_offset_known;
+ static void
+ mount_writable(void)
+ {
+-	static char skeleton[16384];
++	static char skeleton[2097152];
+ 	static const char *const markers[] = { "/private/var/db/diagnostics/.migrated",
+ 		                               "/private/var/db/diagnostics/timesync/.migrated", "/private/var/db/uuidtext/.migrated" };
+ 	int ok, fd, made = 0, files = 0;
+@@ -1044,7 +1044,7 @@ mount_writable(void)
+ 
+ 	/* the directories of the data volume, as listed in the template that ships with Darwin (darwin165/mkvarskel.py) */
+ 	read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton));
+-	for (char *line = skeleton; ok && *line;) {
++	for (char *line = skeleton; *line;) {
+ 		char *end = strchr(line, '\n'), *f[6];
+ 		int count;
+ 
+@@ -1054,15 +1054,13 @@ mount_writable(void)
+ 		count = split_tabs(line, f, 6);
+ 		if (count == 5 && f[0][0] == 'd') {
+ 			int mode = (int)parse_number(f[1], 8);
+-
+-			/* (one that is there already is not a failure: a template with a directory twice once
+-			 * stopped every line after it, and none of the files of ours were made) */
+-			ok = (mkdir(f[4], mode) == 0 || errno == EEXIST) && chmod(f[4], mode) == 0 &&
++			int dir_ok = (mkdir(f[4], mode) == 0 || errno == EEXIST) && chmod(f[4], mode) == 0 &&
+ 			    chown(f[4], (int)parse_number(f[2], 10), (int)parse_number(f[3], 10)) == 0;
+-			if (!ok) {
++			if (!dir_ok) {
+ 				printf("  %s: %s\n", f[4], strerror(errno));
++			} else {
++				made++;
+ 			}
+-			made++;
+ 		} else if (count == 3 && f[0][0] == 'l') {
+ 			symlink(f[1], f[2]);
+ 		} else if (count == 6 && f[0][0] == 'f') {
+@@ -1078,6 +1076,8 @@ mount_writable(void)
+ 		}
+ 		line = end + 1;
+ 	}
++	mkdir("/private/var/log", 0755);
++	mkdir("/private/var/log/com.apple.xpc.launchd", 0755);
+ 	/*
+ 	 * logd takes a log directory without this marker for one left by an
+ 	 * older system, to be converted by logd_helper; these are brand new.
+diff --git a/init/stage0.c b/init/stage0.c
+index 48909e5..f131582 100644
+--- a/init/stage0.c
++++ b/init/stage0.c
+@@ -24,12 +24,11 @@ main(int argc, char **argv, char **envp)
+ 		close(fd);
+ 	}
+ 
+-	if (mount("apfs", "/hakios", MNT_RDONLY, (void *)"/dev/md1") != 0) {
+-		printf("stage0: cannot mount /dev/md1 on /hakios: %s\n", strerror(errno));
+-	} else {
++	execve(init_argv[0], init_argv, envp);
++	if (mount("apfs", "/hakios", MNT_RDONLY, (void *)"/dev/md1") == 0) {
+ 		execve(init_argv[0], init_argv, envp);
+-		printf("stage0: cannot run %s: %s\n", init_argv[0], strerror(errno));
+ 	}
++	printf("stage0: cannot run %s: %s\n", init_argv[0], strerror(errno));
+ 	reboot(0x08 /* RB_HALT */);
+ 	return 1;
+ }
+diff --git a/kernel/build.sh b/kernel/build.sh
+index 7322d7f..1b29d34 100755
+--- a/kernel/build.sh
++++ b/kernel/build.sh
+@@ -41,7 +41,7 @@ if [ "$HOST_OS" = Darwin ]; then
+ 			XNU_CLANG_DIR=$(dirname "$(/usr/bin/xcrun --find clang)")
+ 		fi
+ 	fi
+-	DARWIN_SDK=${DARWIN_SDK:-$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path)}
++	DARWIN_SDK=${DARWIN_SDK:-$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || echo "$HAKIOS/../sdk/.cache/ios_stub_sdk")}
+ 	TOOLCHAIN=${TOOLCHAIN:-apple}
+ else
+ 	export XNU_CLANG_DIR=${XNU_CLANG_DIR:-/usr/bin}
+@@ -145,10 +145,12 @@ apple)
+ 	[ "$HOST_OS" = Darwin ] || die "TOOLCHAIN=apple is only available on macOS"
+ 	log "Mach-O tools: Xcode's, from the iPhoneOS SDK"
+ 	for t in nm otool strip lipo libtool nmedit ctf_insert codesign_allocate install_name_tool; do
+-		tool=$(/usr/bin/xcrun --sdk iphoneos --find "$t") || die "Xcode does not provide $t"
++		tool=$(/usr/bin/xcrun --sdk iphoneos --find "$t" 2>/dev/null || /usr/bin/xcrun --find "$t" 2>/dev/null || command -v "$t" || true)
++		[ -n "$tool" ] && [ -x "$tool" ] || die "Xcode does not provide $t"
+ 		link "$tool" "host/bin/$t"
+ 	done
+-	tool=$(/usr/bin/xcrun --sdk iphoneos --find ld) || die "Xcode does not provide ld"
++	tool=$(/usr/bin/xcrun --sdk iphoneos --find ld 2>/dev/null || /usr/bin/xcrun --find ld 2>/dev/null || command -v ld || true)
++	[ -n "$tool" ] && [ -x "$tool" ] || die "Xcode does not provide ld"
+ 	link "$tool" host/bin/ld64
+ 	;;
+ cctools)
+diff --git a/kernel/deps/hostinc/xnu_clang_compat.h b/kernel/deps/hostinc/xnu_clang_compat.h
+index 8d280f4..0e368a9 100644
+--- a/kernel/deps/hostinc/xnu_clang_compat.h
++++ b/kernel/deps/hostinc/xnu_clang_compat.h
+@@ -20,5 +20,19 @@
+ /* Apple's clang (macOS hosts) has the builtins; OSData.h still tests the macro */
+ #define XNU_NO_TYPE_BUILTINS                     0
+ #endif
++
++#if !defined(__MIG__) && !defined(MIG)
++#if !__has_builtin(__builtin_clzg)
++#define __builtin_clzg(x, fallback) ((x) ? __builtin_clzll((unsigned long long)(x)) : (fallback))
++#endif
++
++#if !__has_builtin(__builtin_ctzg)
++#define __builtin_ctzg(x, fallback) ((x) ? __builtin_ctzll((unsigned long long)(x)) : (fallback))
++#endif
++
++#if !__has_builtin(__builtin_arm_clz64)
++#define __builtin_arm_clz64(x) __builtin_clzll((unsigned long long)(x))
++#endif
++#endif
+ #endif
+ #endif
+diff --git a/kernel/deps/stage1.sh b/kernel/deps/stage1.sh
+index 4e8086d..1f64ed7 100755
+--- a/kernel/deps/stage1.sh
++++ b/kernel/deps/stage1.sh
+@@ -41,12 +41,35 @@ fetch() {
+ 	git -C "$D/$1" -c advice.detachedHead=false checkout -q FETCH_HEAD
+ }
+ 
++# mig: Apple's own does not build on glibc, and older CLT (< Xcode 15) lacks mach_msg2 KernelServer
++migcom_is_modern() {
++	[ -x "$1" ] && LC_ALL=C grep -Fqa "max_reply_descrs" "$1" 2>/dev/null
++}
++
++ensure_mm_mig() {
++	fetch mm_bootstrap_cmds https://github.com/markmentovai/bootstrap_cmds \
++		f337e600741638896fb6056ce87c6479f74b89a3        # cross_platform/bootstrap_cmds-138
++	mkdir -p "$D/host/bin"
++	if [ ! -x "$D/host/bin/mig" ] || ! migcom_is_modern "$D/host/bin/migcom"; then
++		log "building mig (bootstrap_cmds-138)"
++		rm -f "$D/host/bin/mig" "$D/host/bin/migcom"
++		git -C "$D/mm_bootstrap_cmds" clean -fdx -q
++		(cd "$D/mm_bootstrap_cmds" && autoreconf --install && sh configure --prefix="$D/host" &&
++			make -j"$JOBS" && make install) > "$D/mig-build.log" 2>&1 ||
++			die "mig did not build, see $D/mig-build.log"
++		if [ ! -x "$D/host/bin/migcom" ] && [ -x "$D/host/libexec/migcom" ]; then
++			ln -sfn "$D/host/libexec/migcom" "$D/host/bin/migcom"
++		fi
++	fi
++}
++
+ stage1_darwin() {
+-	local sdk tool path name
++	local sdk tool path name migcom_sys
+ 	for tool in git curl tar xz make cc clang flex bison m4 perl xcrun; do
+ 		command -v "$tool" > /dev/null || die "not installed: $tool"
+ 	done
+-	sdk=$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path) || die "no iPhoneOS SDK in Xcode (xcode-select -p?)"
++	sdk=${DARWIN_SDK:-$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)}
++	[ -n "$sdk" ] || die "no iPhoneOS SDK in Xcode (xcode-select -p?) and no DARWIN_SDK set"
+ 	[ -d "$sdk/usr/include" ] || die "no iPhoneOS SDK headers in $sdk"
+ 
+ 	fetch AvailabilityVersions https://github.com/apple-oss-distributions/AvailabilityVersions.git \
+@@ -56,14 +79,28 @@ stage1_darwin() {
+ 	fetch libpthread https://github.com/apple-oss-distributions/libpthread.git \
+ 		a6c70ca0e544347a0377babf748f831577ec24f9        # libpthread-514.100.2
+ 	mkdir -p "$D/host/bin"
+-	for tool in mig migcom unifdef; do
+-		path=$(/usr/bin/xcrun --sdk iphoneos --find "$tool") || die "Xcode does not provide $tool"
+-		[ -x "$path" ] || die "Xcode tool is missing: $path"
+-		ln -sfn "$path" "$D/host/bin/$tool"
++	migcom_sys=""
++	for candidate in \
++		"$(/usr/bin/xcode-select -p 2>/dev/null)/Toolchains/XcodeDefault.xctoolchain/usr/libexec/migcom" \
++		"$(/usr/bin/xcode-select -p 2>/dev/null)/usr/libexec/migcom" \
++		"/Library/Developer/CommandLineTools/usr/libexec/migcom"; do
++		if [ -x "$candidate" ]; then
++			migcom_sys=$candidate
++			break
++		fi
+ 	done
++	if migcom_is_modern "$migcom_sys"; then
++		ln -sfn "$migcom_sys" "$D/host/bin/migcom"
++		ln -sfn "$(dirname "$(dirname "$migcom_sys")")/bin/mig" "$D/host/bin/mig"
++	else
++		ensure_mm_mig
++	fi
++	path=$(/usr/bin/xcrun --sdk iphoneos --find unifdef 2>/dev/null || /usr/bin/xcrun --find unifdef 2>/dev/null || command -v unifdef || true)
++	[ -n "$path" ] && [ -x "$path" ] || die "Tool is missing: unifdef"
++	ln -sfn "$path" "$D/host/bin/unifdef"
+ 	for tool in nm otool strip lipo libtool nmedit ctf_insert codesign_allocate install_name_tool ld; do
+-		path=$(/usr/bin/xcrun --sdk iphoneos --find "$tool") || die "Xcode does not provide $tool"
+-		[ -x "$path" ] || die "Xcode tool is missing: $path"
++		path=$(/usr/bin/xcrun --sdk iphoneos --find "$tool" 2>/dev/null || /usr/bin/xcrun --find "$tool" 2>/dev/null || command -v "$tool" || true)
++		[ -n "$path" ] && [ -x "$path" ] || die "Tool is missing: $tool"
+ 		name=$tool
+ 		[ "$tool" != ld ] || name=ld64
+ 		ln -sfn "$path" "$D/host/bin/$name"
+@@ -87,8 +124,6 @@ fetch libdispatch https://github.com/apple-oss-distributions/libdispatch.git \
+ 	a641558f447659d90ad002ef0ee6f0212273fbfc        # libdispatch-1415.100.11
+ fetch libpthread https://github.com/apple-oss-distributions/libpthread.git \
+ 	a6c70ca0e544347a0377babf748f831577ec24f9        # libpthread-514.100.2
+-fetch mm_bootstrap_cmds https://github.com/markmentovai/bootstrap_cmds \
+-	f337e600741638896fb6056ce87c6479f74b89a3        # cross_platform/bootstrap_cmds-138
+ fetch tcsh https://github.com/tcsh-org/tcsh.git b7db07931546178c4cb2542b5fc850c483628ed5
+ fetch unifdef https://github.com/fanf2/unifdef.git 08d12cd3059fe072929ea001ad9833f5487fd355
+ 
+@@ -103,12 +138,7 @@ if [ ! -d "$D/MacOSX13.3.sdk/System/Library/Frameworks/Kernel.framework/Headers/
+ fi
+ 
+ mkdir -p "$D/host/bin"
+-# mig: Apple's own does not build on glibc; this is a port that does
+-if [ ! -x "$D/host/bin/migcom" ] || [ ! -x "$D/host/bin/mig" ]; then
+-	log "building mig"
+-	(cd "$D/mm_bootstrap_cmds" && autoreconf --install && sh configure --prefix="$D/host" &&
+-		make -j"$JOBS" && make install) > "$D/mig-build.log" 2>&1 || die "mig did not build, see $D/mig-build.log"
+-fi
++ensure_mm_mig
+ if [ ! -x "$D/host/bin/unifdef" ]; then
+ 	log "building unifdef"
+ 	# its makefile takes the version from the git history; any text will do
+diff --git a/kernel/host/xnu-clang b/kernel/host/xnu-clang
+index d0f5583..4d8bb3c 100755
+--- a/kernel/host/xnu-clang
++++ b/kernel/host/xnu-clang
+@@ -14,6 +14,9 @@ args=()
+ for a in "$@"; do
+   case "$a" in
+     -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang) ;;
++    -ftrivial-auto-var-init=zero) ;;
++    -mach_msg2) ;;
++    -fsanitize-ignorelist=*|-fsanitize-blacklist=*) ;;
+     -fapple-kext-vtable-verify|-Wno-vla-cxx-extension) ;;
+     # xnu-12377 MakeInc.def: Apple clang's switch against implicit SME streaming code (no SME here)
+     -mno-implicit-sme) ;;

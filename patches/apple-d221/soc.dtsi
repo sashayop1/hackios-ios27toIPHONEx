@@ -1,0 +1,7 @@
+/dts-v1/;
+
+// Apple A11 Bionic (T8015) SoC. Peripheral addresses are discovered from the iBoot/PongoOS device tree.
+/ {
+	name = "apple-t8015";
+	description = "Apple A11 Bionic (T8015)";
+};

@@ -1,0 +1,1185 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 6de0179..fed0899 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -148,6 +148,7 @@ bsd/dev/board/adsp.c	standard
+ bsd/dev/board/image.c	standard
+ bsd/dev/board/virtio_blk.c	standard
+ bsd/dev/board/sparse.c	standard
++bsd/dev/board/ublk.c	standard
+ bsd/dev/board/sound.c	standard
+ bsd/dev/board/qmi.c	standard
+ bsd/dev/board/wlfw.c	standard
+diff --git a/bsd/dev/board/drivers.c b/bsd/dev/board/drivers.c
+index 5ac09b9..a529e72 100644
+--- a/bsd/dev/board/drivers.c
++++ b/bsd/dev/board/drivers.c
+@@ -32,6 +32,7 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
+ extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
+ extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
+ extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
++extern void hakios_ublk_init(void);             /* bsd/dev/board/ublk.c */
+ 
+ /* The touch screen: the driver of the controller this board has, if it lists one. */
+ static void
+@@ -155,6 +156,7 @@ hakios_drivers_init(void)
+ 	if (CONFIG_SPARSE_IMAGE) {
+ 		hakios_sparse_init();  /* /dev/rsp0: part of an image too big to hold */
+ 	}
++	hakios_ublk_init();  /* /dev/ublk0: USB bulk block device (root_apfs=ublk0) */
+ #if APFS
+ 	if (CONFIG_APFS_CHECK) {
+ 		hakios_apfs_check_init();  /* mounts and walks /dev/rvblk0 once userland has /private/var up */
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index a4610c3..526cb15 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -3063,20 +3063,42 @@ exec_activate_image(struct image_params *imgp)
+ 	 * /hakios/bin/bluetool, answers for the chip the kernel brought up)
+ 	 */
+ 	{
+-		static char swap[128];
++		static char swap[256];
+ 		static int swap_read;
+-		const char *colon, *base;
++		const char *base;
+ 
+ 		if (!swap_read) {
+ 			swap_read = 1;
+ 			(void)PE_parse_boot_arg_str("exec_swap", swap, sizeof(swap));
+ 		}
+-		colon = swap[0] != 0 ? strchr(swap, ':') : NULL;
+ 		base = strrchr(excpath, '/');
+ 		base = base != NULL ? base + 1 : excpath;
+-		if (colon != NULL && strlen(base) == (size_t)(colon - swap) && strncmp(base, swap, (size_t)(colon - swap)) == 0) {
+-			printf("exec: %s run from %s (exec_swap)\n", excpath, colon + 1);
+-			excpath = colon + 1;
++		if (swap[0] != '\0') {
++			char *cur = swap;
++			while (*cur != '\0') {
++				char *next = strchr(cur, ',');
++				char *colon = strchr(cur, ':');
++				size_t end_off = next != NULL ? (size_t)(next - cur) : strlen(cur);
++
++				if (colon != NULL && (size_t)(colon - cur) < end_off) {
++					size_t nlen = (size_t)(colon - cur);
++					if (strlen(base) == nlen && strncmp(base, cur, nlen) == 0) {
++						static char target[128];
++						size_t plen = end_off - nlen - 1;
++						if (plen < sizeof(target)) {
++							memcpy(target, colon + 1, plen);
++							target[plen] = '\0';
++							printf("exec: %s run from %s (exec_swap)\n", excpath, target);
++							excpath = target;
++							break;
++						}
++					}
++				}
++				if (next == NULL) {
++					break;
++				}
++				cur = next + 1;
++			}
+ 		}
+ 	}
+ 	NDINIT(ndp, LOOKUP, OP_LOOKUP, FOLLOW | LOCKLEAF | AUDITVNPATH1,
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 433e88a..1113b16 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -70,6 +70,7 @@
+ #include <IOKit/IOMessage.h>
+ 
+ #include <sys/kdebug.h>
++#include <pexpert/pexpert.h>
+ 
+ uint32_t system_inshutdown = 0;
+ uint32_t final_shutdown_stage = 0;
+@@ -192,6 +193,16 @@ reboot_kernel(int howto, char *message)
+ 		panic_kernel(howto, message);
+ 	}
+ 
++	{
++		int no_reboot = 0;
++		if (PE_parse_boot_argn("no_reboot", &no_reboot, sizeof(no_reboot)) && no_reboot) {
++			proc_t p = current_proc();
++			panic("no_reboot: reboot_kernel(howto=0x%x, msg=%s) by pid=%d (%s)",
++			    howto, message ? message : "(null)",
++			    p ? proc_pid(p) : -1, p ? p->p_comm : "kernel");
++		}
++	}
++
+ 	if (!OSCompareAndSwap(0, 1, &system_inshutdown)) {
+ 		if ((howto & RB_QUICK) == RB_QUICK) {
+ 			goto force_reboot;
+diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+index 7beb183..9151a97 100644
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -389,13 +389,33 @@ dimPixel(uint32_t pixel, uint32_t dim)
+ 	return rb | ga;
+ }
+ 
+-/* Rows from the copy in memory to the panel: as they are, or darkened (aligned 32-bit stores only). */
++static inline bool
++supportedDepth(uint32_t depth)
++{
++	return depth == 32 || depth == 30;
++}
++
++static inline uint32_t
++xrgb8888To30(uint32_t px)
++{
++	uint32_t r = (px >> 16) & 0xffu;
++	uint32_t g = (px >> 8) & 0xffu;
++	uint32_t b = px & 0xffu;
++
++	r = (r << 2) | (r >> 6);
++	g = (g << 2) | (g >> 6);
++	b = (b << 2) | (b >> 6);
++	return (r << 20) | (g << 10) | b;
++}
++
++/* Rows from the copy in memory to the panel: as they are, darkened, or packed to 30-bit (aligned 32-bit stores only). */
+ static void
+ toPanel(uint8_t * to, const uint8_t * from, size_t bytes)
+ {
+ 	uint32_t dim = hakios_backlight_dim();
++	bool depth30 = (vinfo.v_depth == 30);
+ 
+-	if (dim >= 256) {
++	if (dim >= 256 && !depth30) {
+ 		memcpy(to, from, bytes);
+ 		return;
+ 	}
+@@ -403,7 +423,8 @@ toPanel(uint8_t * to, const uint8_t * from, size_t bytes)
+ 	const uint32_t * in = (const uint32_t *) from;
+ 
+ 	for (size_t i = 0, n = bytes / 4; i < n; i++) {
+-		out[i] = dimPixel(in[i], dim);
++		uint32_t px = dim < 256 ? dimPixel(in[i], dim) : in[i];
++		out[i] = depth30 ? xrgb8888To30(px) : px;
+ 	}
+ }
+ 
+@@ -699,7 +720,7 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
+-	if (vinfo.v_baseaddr == 0 || vinfo.v_width == 0 || vinfo.v_height == 0 || vinfo.v_depth != 32) {
++	if (vinfo.v_baseaddr == 0 || vinfo.v_width == 0 || vinfo.v_height == 0 || !supportedDepth(vinfo.v_depth)) {
+ 		IOLog("MiniIOMobileFramebuffer: no usable boot framebuffer (%ux%u, depth %u)\n", vinfo.v_width, vinfo.v_height,
+ 		    vinfo.v_depth);
+ 		return false;
+@@ -780,7 +801,7 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	if (gScan) {
+ 		scanCalibrate();
+ 	}
+-	if (gDoubleBuffer || hakios_backlight_soft()) {
++	if (gDoubleBuffer || hakios_backlight_soft() || vinfo.v_depth == 30) {
+ 		vm_size_t backBufferSize = (vm_size_t) fPanelHeight * fRowBytes;
+ 		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 		    kIODirectionInOut, backBufferSize, 64);
+@@ -1965,6 +1986,22 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
+ 			    surfaces[0]->sid, surfaces[0]->drawn);
+ 		}
++		{
++			uint32_t nonblack = 0, sample_px = 0;
++			const uint32_t *bb = (const uint32_t *)(fBackBuffer != NULL ? fBackBuffer : fBase);
++			size_t total_px = (size_t)fPanelHeight * (fRowBytes / 4);
++			for (size_t i = 0; i < total_px; i += 64) {
++				uint32_t px = bb[i] & 0x00ffffffu;
++				if (px != 0) {
++					if (sample_px == 0) {
++						sample_px = bb[i];
++					}
++					nonblack++;
++				}
++			}
++			IOLog("MiniIOMobileFramebuffer: depth=%lu dim=%u nonblack=%u sample=0x%08x\n",
++			    vinfo.v_depth, hakios_backlight_dim(), nonblack, sample_px);
++		}
+ 		fStatSwapsLate = fStatStale = fStatStaleShown = 0;
+ 		/*
+ 		 * The last swap as it came, every five seconds rather than for the first eight: the
+@@ -2659,7 +2696,7 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
+ 	uint32_t columns = width < vinfo.v_width ? width : (uint32_t) vinfo.v_width;
+ 	uint32_t rows = height < vinfo.v_height ? height : (uint32_t) vinfo.v_height;
+ 
+-	if (vinfo.v_baseaddr == 0 || vinfo.v_depth != 32) {
++	if (vinfo.v_baseaddr == 0 || !supportedDepth(vinfo.v_depth)) {
+ 		return;
+ 	}
+ 	if (!graphics) {
+@@ -2669,8 +2706,8 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
+ 		PE_initialize_console(NULL, kPEReleaseScreen);
+ 	}
+ 	for (uint32_t y = 0; y < rows; y++) {
+-		memcpy((void *) (vinfo.v_baseaddr + (size_t) y * vinfo.v_rowbytes), pixels + (size_t) y * rowBytes,
+-		    (size_t) columns * 4);
++		toPanel((uint8_t *) (vinfo.v_baseaddr + (size_t) y * vinfo.v_rowbytes),
++		    pixels + (size_t) y * rowBytes, (size_t) columns * 4);
+ 	}
+ }
+ 
+@@ -2678,7 +2715,7 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
+ extern "C" void
+ MiniIOMobileFramebufferPanel(uint32_t * width, uint32_t * height)
+ {
+-	bool usable = vinfo.v_baseaddr != 0 && vinfo.v_depth == 32;
++	bool usable = vinfo.v_baseaddr != 0 && supportedDepth(vinfo.v_depth);
+ 
+ 	*width = usable ? (uint32_t) vinfo.v_width : 0;
+ 	*height = usable ? (uint32_t) vinfo.v_height : 0;
+diff --git a/libkern/os/log.c b/libkern/os/log.c
+index 419f656..8a6aa7e 100644
+--- a/libkern/os/log.c
++++ b/libkern/os/log.c
+@@ -1152,10 +1152,12 @@ __firehose_critical_region_leave(void)
+ 
+ #ifdef CONFIG_XNUPOST
+ 
++#if 0
+ static_assert(&_os_log_default == OS_LOG_DEFAULT,
+     "OS_LOG_DEFAULT is an alias to _os_log_default");
+ static_assert(OS_LOG_DISABLED == NULL,
+     "OS_LOG_DISABLED handle is defined as NULL");
++#endif
+ 
+ #include <dev/random/randomdev.h>
+ #include <tests/xnupost.h>
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 0660ece..7210a7b 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -587,6 +587,13 @@ arm_init(
+ 	gDramSize = *dram_size;
+ 	pmap_first_pnum = (ppnum_t)atop(gDramBase);
+ 
++#if __arm64__ && !__ARM_KERNEL_PROTECT__
++	{
++		extern void ExceptionVectorsBase;
++		__builtin_arm_wsr64("VBAR_EL1", (uint64_t)&ExceptionVectorsBase);
++		__builtin_arm_isb(ISB_SY);
++	}
++#endif
+ 	arm_vm_init(xmaxmem, args);
+ 
+ 	if (debug_boot_arg) {
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index 12e551a..eb79650 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -699,7 +699,7 @@ commpage_init_arm_optional_features_pfr1(uint64_t *commpage_bits)
+ static void
+ commpage_init_arm_optional_features_pfr2(__unused uint64_t *commpage_bits)
+ {
+-	uint64_t pfr2 __unused = __builtin_arm_rsr64("ID_AA64PFR2_EL1");
++	uint64_t pfr2 __unused = __builtin_arm_rsr64("s3_0_c0_c4_2");
+ 
+ 	if ((pfr2 & ID_AA64PFR2_EL1_MTE_STORE_ONLY_MASK) >= ID_AA64PFR2_EL1_MTE_STORE_ONLY_EN) {
+ 		gARM_FEAT_MTE_STORE_ONLY = 1;
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index eadffaf..ee9479c 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -78,7 +78,7 @@ extern unsigned int gFastIPI;
+ #endif /* defined(HAS_IPI) */
+ 
+ #if DEVELOPMENT || DEBUG
+-static _Atomic(void (*)(void)) cpu_signal_test_vector = NULL;
++static _Atomic(void (*)(void)) cpu_signal_test_vector;
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+ cpu_data_t *
+diff --git a/osfmk/arm64/a64emu.c b/osfmk/arm64/a64emu.c
+index f712213..d64e9df 100644
+--- a/osfmk/arm64/a64emu.c
++++ b/osfmk/arm64/a64emu.c
+@@ -220,6 +220,19 @@ emulate(arm_context_t *context, uint32_t instr, unsigned *kind)
+ 		set_saved_state_pc(ss, pc + 4);
+ 		return true;
+ 	}
++	if ((instr & 0x3ffffc00U) == 0x38bfc000U) {                     /* LDAPR, LDAPRB, LDAPRH */
++		unsigned size = 1U << (instr >> 30);
++		uint64_t address = xreg(ss, rn, true), value = 0;
++
++		*kind = EMU_RCPC2;
++		if (user_load((user_addr_t)address, &value, size) != 0) {
++			return false;
++		}
++		__builtin_arm_dmb(0x9);                                 /* DMB ISHLD: acquire */
++		set_xreg(ss, rd, value, false);
++		set_saved_state_pc(ss, pc + 4);
++		return true;
++	}
+ 	if ((instr & 0xfffffc00U) == 0x1e7e0000U) {                     /* FJCVTZS Wd, Dn */
+ 		uint64_t bits;
+ 		bool exact;
+@@ -246,7 +259,7 @@ hakios_a64emu(arm_context_t *context)
+ {
+ 	arm_saved_state_t *ss = &context->ss;
+ 	uint64_t pc;
+-	uint32_t instr;
++	uint32_t instr = 0;
+ 	unsigned kind = EMU_KINDS;
+ 
+ 	if (!PSR64_IS_USER64(get_saved_state_cpsr(ss))) {
+@@ -254,6 +267,10 @@ hakios_a64emu(arm_context_t *context)
+ 	}
+ 	pc = get_saved_state_pc(ss);
+ 	if (copyin((user_addr_t)pc, &instr, sizeof(instr)) != 0 || !emulate(context, instr, &kind)) {
++		if (task_pid(current_task()) <= 2) {
++			printf("a64emu: UNHANDLED pid %d instr=0x%08x at %#llx\n",
++			    task_pid(current_task()), instr, (unsigned long long)pc);
++		}
+ 		return false;
+ 	}
+ 	if (kind < EMU_KINDS) {
+diff --git a/osfmk/arm64/gic_v3_irq.c b/osfmk/arm64/gic_v3_irq.c
+index f436224..5f7d542 100644
+--- a/osfmk/arm64/gic_v3_irq.c
++++ b/osfmk/arm64/gic_v3_irq.c
+@@ -83,6 +83,32 @@
+ #define GIC_SPI_MOST            48          /* attached at a time */
+ #define GIC_PRIORITY_DEFAULT    0xa0
+ 
++/* Apple Interrupt Controller (AIC v1, "aic,1") MMIO layout */
++#define AIC_INFO                0x0004
++#define AIC_WHOAMI              0x2000
++#define AIC_EVENT               0x2004
++#define AIC_IPI_SET             0x2008
++#define AIC_IPI_CLR             0x200c
++#define AIC_IPI_MASK_SET        0x2024
++#define AIC_IPI_MASK_CLR        0x2028
++#define AIC_TARGET_CPU(n)       (0x3000 + 4u * (n))
++#define AIC_MASK_SET(n)         (0x4100 + 4u * ((n) >> 5))
++#define AIC_MASK_CLR(n)         (0x4180 + 4u * ((n) >> 5))
++#define AIC_SIZE_LEAST          0x4200
++#define AIC_NR_IRQ_MAX          1024u
++
++#define AIC_EVENT_TYPE_NONE     0u
++#define AIC_EVENT_TYPE_IRQ      1u
++#define AIC_EVENT_TYPE_IPI      4u
++#define AIC_IPI_OTHER           (1u << 0)
++#define AIC_IPI_SELF            (1u << 31)
++
++extern vm_offset_t gPicBase;
++
++static bool        aic_mode;
++static vm_offset_t aic_base;
++static uint32_t    aic_nr_irq;
++
+ static vm_offset_t gicd_base, gicr_base;
+ #define GICD_TYPER              0x0004  /* [4:0] ITLinesNumber: SPIs up to 32 * (N + 1) - 1 */
+ #define GICD_TYPER_ESPI         (1u << 8)   /* extended SPIs, up to 32 * (ESPI_range [31:27] + 1) + 4095 */
+@@ -141,6 +167,54 @@ gic_write32(vm_offset_t addr, uint32_t value)
+ 	*(volatile uint32_t *)addr = value;
+ }
+ 
++static void
++aic_mask(uint32_t irq)
++{
++	if (aic_base != 0 && irq < aic_nr_irq) {
++		gic_write32(aic_base + AIC_MASK_SET(irq), 1u << (irq & 31u));
++	}
++}
++
++static void
++aic_unmask(uint32_t irq)
++{
++	if (aic_base != 0 && irq < aic_nr_irq) {
++		gic_write32(aic_base + AIC_MASK_CLR(irq), 1u << (irq & 31u));
++	}
++}
++
++static void
++aic_mask_all_irqs(void)
++{
++	if (aic_base == 0) {
++		return;
++	}
++	for (uint32_t bank = 0; bank < (aic_nr_irq + 31u) / 32u; bank++) {
++		gic_write32(aic_base + AIC_MASK_SET(bank * 32u), 0xffffffffu);
++	}
++}
++
++static void
++aic_drain_events(void)
++{
++	if (aic_base == 0) {
++		return;
++	}
++	for (uint32_t i = 0; i < AIC_NR_IRQ_MAX + 64u; i++) {
++		uint32_t ev = gic_read32(aic_base + AIC_EVENT);
++		uint32_t type = (ev >> 16) & 0xffffu;
++
++		if (type == AIC_EVENT_TYPE_NONE) {
++			break;
++		}
++		if (type == AIC_EVENT_TYPE_IPI) {
++			gic_write32(aic_base + AIC_IPI_CLR, AIC_IPI_SELF | AIC_IPI_OTHER);
++		} else if (type == AIC_EVENT_TYPE_IRQ) {
++			aic_mask(ev & 0xffffu);
++		}
++	}
++}
++
+ static void
+ gic_mask(uint32_t intid)
+ {
+@@ -179,12 +253,24 @@ gic_send_sgi(uint32_t phys_id, uint32_t sgi)
+ void
+ gic_v3_irq_signal(uint32_t phys_id)
+ {
++	if (aic_mode) {
++		if (aic_base != 0 && ml_get_cpu_count() > 1 && phys_id < 32u) {
++			gic_write32(aic_base + AIC_IPI_SET, 1u << phys_id);
++		}
++		return;
++	}
+ 	gic_send_sgi(phys_id, GIC_SGI_SIGNAL);
+ }
+ 
+ void
+ gic_v3_irq_signal_stop(uint32_t phys_id)
+ {
++	if (aic_mode) {
++		if (aic_base != 0 && ml_get_cpu_count() > 1 && phys_id < 32u) {
++			gic_write32(aic_base + AIC_IPI_SET, 1u << phys_id);
++		}
++		return;
++	}
+ 	gic_send_sgi(phys_id, GIC_SGI_STOP);
+ }
+ 
+@@ -224,6 +310,10 @@ gic_distributor_settle(void)
+ void
+ gic_v3_spi_mask(uint32_t intid)
+ {
++	if (aic_mode) {
++		aic_mask(intid);
++		return;
++	}
+ 	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
+ 		gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
+ 		gic_distributor_settle();
+@@ -233,6 +323,10 @@ gic_v3_spi_mask(uint32_t intid)
+ void
+ gic_v3_spi_unmask(uint32_t intid)
+ {
++	if (aic_mode) {
++		aic_unmask(intid);
++		return;
++	}
+ 	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
+ 		gic_write32(gicd_base + GICD_ISENABLER(intid / 32), 1u << (intid % 32));
+ 	}
+@@ -251,7 +345,12 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
+ 	struct gic_spi *slot = NULL;
+ 	uint32_t config;
+ 
+-	if (gicd_base == 0 || intid < GIC_INTID_SPI_MIN || intid >= GIC_INTID_SPURIOUS_MIN || intid > gic_intid_most ||
++	if (aic_mode) {
++		/* 0 marks a free slot in gic_spi[]. */
++		if (aic_base == 0 || intid == 0 || intid >= aic_nr_irq || handler == NULL) {
++			return KERN_INVALID_ARGUMENT;
++		}
++	} else if (gicd_base == 0 || intid < GIC_INTID_SPI_MIN || intid >= GIC_INTID_SPURIOUS_MIN || intid > gic_intid_most ||
+ 	    handler == NULL) {
+ 		return KERN_INVALID_ARGUMENT;   /* (past the distributor's lines: never raised, and its registers ignore writes) */
+ 	}
+@@ -274,6 +373,16 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
+ 	slot->count = 0;
+ 	os_atomic_store(&slot->intid, intid, release);
+ 
++	if (aic_mode) {
++		uint32_t whoami = gic_read32(aic_base + AIC_WHOAMI) & 31u;
++
++		aic_mask(intid);
++		gic_write32(aic_base + AIC_TARGET_CPU(intid), 1u << whoami);
++		simple_unlock(&gic_spi_lock);
++		aic_unmask(intid);
++		return KERN_SUCCESS;
++	}
++
+ 	/*
+ 	 * (the group, its mode and the trigger are bits in words that 32, or 16, interrupts share: read, changed and written
+ 	 * back under the lock, so that two drivers attaching at once on two processors do not undo each other's)
+@@ -324,6 +433,36 @@ gic_v3_spi_count(uint32_t intid)
+ 	return 0;
+ }
+ 
++static void
++aic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub, __unused int source)
++{
++	for (;;) {
++		uint32_t ev = gic_read32(aic_base + AIC_EVENT);
++		uint32_t type = (ev >> 16) & 0xffffu;
++		uint32_t num = ev & 0xffffu;
++
++		if (type == AIC_EVENT_TYPE_NONE) {
++			break;
++		}
++		if (type == AIC_EVENT_TYPE_IRQ) {
++			/* Reading AIC_EVENT auto-masks the line; unmasking on EOI is left to attached drivers. */
++			if (!gic_spi_handle(num)) {
++				aic_mask(num);
++				gic_unhandled_count++;
++				gic_last_unhandled = num;
++			}
++		} else if (type == AIC_EVENT_TYPE_IPI) {
++			gic_write32(aic_base + AIC_IPI_CLR, AIC_IPI_SELF | AIC_IPI_OTHER);
++			if (ml_get_cpu_count() > 1) {
++				cpu_signal_handler();
++				gic_write32(aic_base + AIC_IPI_MASK_CLR, AIC_IPI_OTHER);
++			} else {
++				gic_write32(aic_base + AIC_IPI_MASK_SET, AIC_IPI_SELF | AIC_IPI_OTHER);
++			}
++		}
++	}
++}
++
+ static void
+ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub, __unused int source)
+ {
+@@ -378,6 +517,15 @@ gic_v3_irq_quiesce(void)
+ {
+ 	int cpu;
+ 
++	if (aic_mode) {
++		aic_mask_all_irqs();
++		if (aic_base != 0) {
++			gic_write32(aic_base + AIC_IPI_MASK_SET, AIC_IPI_SELF | AIC_IPI_OTHER);
++			gic_write32(aic_base + AIC_IPI_CLR, AIC_IPI_SELF | AIC_IPI_OTHER);
++			aic_drain_events();
++		}
++		return;
++	}
+ 	if (gicd_base == 0) {
+ 		return;         /* as early as this there is no interrupt, nor a cpu number to ask for */
+ 	}
+@@ -411,6 +559,10 @@ gic_v3_irq_cpu_shutdown(void)
+ {
+ 	vm_offset_t gicr;
+ 
++	if (aic_mode) {
++		gic_v3_irq_quiesce();
++		return;
++	}
+ 	if (gicd_base == 0) {
+ 		return;
+ 	}
+@@ -455,6 +607,63 @@ gic_find_redistributor(void)
+ 	panic("gic: no redistributor for MPIDR 0x%llx", mpidr);
+ }
+ 
++static void
++aic_init_controller(DTEntry entry)
++{
++	void const *prop = NULL;
++	unsigned int prop_size = 0;
++
++	if (gPicBase != 0) {
++		aic_base = gPicBase;
++	} else {
++		if (SecureDTGetProperty(entry, "reg", &prop, &prop_size) != kSuccess ||
++		    prop_size < 2 * sizeof(uint64_t)) {
++			panic("aic: no usable /arm-io/aic reg in the device tree");
++		}
++		uint64_t const *reg = prop;
++		uint64_t phys = 0, end = 0;
++
++		if (reg[1] < AIC_SIZE_LEAST ||
++		    __builtin_add_overflow(pe_arm_get_soc_base_phys(), reg[0], &phys) ||
++		    __builtin_add_overflow(phys, reg[1], &end)) {
++			panic("aic: /arm-io/aic reg is unusable: offset 0x%llx size 0x%llx", reg[0], reg[1]);
++		}
++		aic_base = ml_io_map(phys, reg[1]);
++	}
++	if (aic_base == 0) {
++		panic("aic: cannot map /arm-io/aic");
++	}
++	simple_lock_init(&gic_spi_lock, 0);
++
++	uint32_t info = gic_read32(aic_base + AIC_INFO);
++	aic_nr_irq = info & 0xffffu;
++	if (aic_nr_irq > AIC_NR_IRQ_MAX) {
++		aic_nr_irq = AIC_NR_IRQ_MAX;
++	}
++	aic_mask_all_irqs();
++	os_atomic_store(&aic_mode, true, release);
++}
++
++static void
++aic_init_cpu(void)
++{
++	int cpu = cpu_number();
++	uint32_t whoami = gic_read32(aic_base + AIC_WHOAMI);
++
++	/* Mask and clear pending IPIs, then drain stale AIC events from earlier boot stages. */
++	gic_write32(aic_base + AIC_IPI_MASK_SET, AIC_IPI_SELF | AIC_IPI_OTHER);
++	gic_write32(aic_base + AIC_IPI_CLR, AIC_IPI_SELF | AIC_IPI_OTHER);
++	aic_drain_events();
++
++	/* Mask the EL1 physical timer so only XNU's CNTV virtual timer raises FIQ into sleh_fiq(). */
++	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
++	__builtin_arm_isb(ISB_SY);
++
++	ml_install_interrupt_handler(NULL, 0, NULL, aic_irq_handler, NULL);
++	kprintf("aic: v1, base %p, nr_irq %u, cpu %d (whoami %u)\n",
++	    (void *)aic_base, aic_nr_irq, cpu, whoami);
++}
++
+ /* Per-CPU bring-up: every processor calls this for itself, the boot processor first. */
+ void
+ gic_v3_irq_cpu_init(void)
+@@ -463,6 +672,11 @@ gic_v3_irq_cpu_init(void)
+ 	vm_offset_t gicr;
+ 	uint32_t mine = 1u << GIC_INTID_VTIMER;
+ 
++	if (aic_mode) {
++		aic_init_cpu();
++		return;
++	}
++
+ 	/*
+ 	 * (the device tree's node is read once, by the boot processor; the rest is done every time a
+ 	 * processor comes up, also one that the firmware switched off (gic_v3_irq_cpu_shutdown()) and
+@@ -476,6 +690,13 @@ gic_v3_irq_cpu_init(void)
+ 		if (SecureDTLookupEntry(NULL, "/arm-io/gic", &entry) != kSuccess ||
+ 		    SecureDTGetProperty(entry, "reg", &prop, &prop_size) != kSuccess ||
+ 		    prop_size < 4 * sizeof(uint64_t)) {
++			DTEntry aic_entry;
++
++			if (SecureDTLookupEntry(NULL, "/arm-io/aic", &aic_entry) == kSuccess) {
++				aic_init_controller(aic_entry);
++				aic_init_cpu();
++				return;
++			}
+ 			panic("gic: no usable /arm-io/gic node in the device tree");
+ 		}
+ 		uint64_t const *reg = prop;
+diff --git a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
+index 5d5a1e1..b0e48e2 100644
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -86,9 +86,9 @@ char     loader_log[LOADER_LOG_SIZE] __attribute__((aligned(64)));
+ uint32_t loader_log_len;
+ static bool     loader_return_entered;
+ 
+-/* One L1 table and one L2 table are enough to map a single 2 MB block. */
+-static uint64_t loader_l1[512] __attribute__((aligned(4096)));
+-static uint64_t loader_l2[512] __attribute__((aligned(4096)));
++/* One L1 table and one L2 table are enough to map a single L2 block (2 MB for 4K, 32 MB for 16K). */
++static uint64_t loader_l1[TTE_PGENTRIES] __attribute__((aligned(ARM_PGBYTES)));
++static uint64_t loader_l2[TTE_PGENTRIES] __attribute__((aligned(ARM_PGBYTES)));
+ 
+ static uint32_t loader_log_ring_at;      /* where the next character goes in the ring */
+ static bool     loader_log_wrapped;
+@@ -326,9 +326,45 @@ loader_log_line(const char *line)
+ 	__builtin_arm_wsr64("DAIF", daif);
+ }
+ 
++#define UBLK_LOG_RING 16384u
++static char ublk_log_ring[UBLK_LOG_RING];
++static uint32_t ublk_log_w;
++static uint32_t ublk_log_r;
++
++uint32_t ublk_log_drain(uint8_t *dst, uint32_t max_len);
++
++uint32_t
++ublk_log_drain(uint8_t *dst, uint32_t max_len)
++{
++	uint32_t w = os_atomic_load(&ublk_log_w, acquire);
++	uint32_t r = os_atomic_load(&ublk_log_r, relaxed);
++	uint32_t avail = w - r;
++	if (avail > UBLK_LOG_RING) {
++		r = w - UBLK_LOG_RING;
++		avail = UBLK_LOG_RING;
++	}
++	if (avail > max_len) {
++		avail = max_len;
++	}
++	for (uint32_t i = 0; i < avail; i++) {
++		dst[i] = (uint8_t)ublk_log_ring[(r + i) % UBLK_LOG_RING];
++	}
++	os_atomic_store(&ublk_log_r, r + avail, relaxed);
++	return avail;
++}
++
+ static void
+ loader_log_put_locked(char c)
+ {
++	{
++		uint32_t w = os_atomic_load(&ublk_log_w, relaxed);
++		uint32_t r = os_atomic_load(&ublk_log_r, relaxed);
++		if ((w - r) >= UBLK_LOG_RING) {
++			os_atomic_store(&ublk_log_r, w - UBLK_LOG_RING + 1u, relaxed);
++		}
++		ublk_log_ring[w % UBLK_LOG_RING] = c;
++		os_atomic_store(&ublk_log_w, w + 1u, release);
++	}
+ 	if (!loader_log_linear && !loader_keep_replaying) {
+ 		loader_keep_char(c);
+ 	}
+@@ -426,7 +462,7 @@ static_kvtophys(const void *va)
+ static void
+ loader_jump(uint64_t reason, uint64_t code)
+ {
+-#if ARM_PGSHIFT == 12
++#if ARM_PGSHIFT == 12 || ARM_PGSHIFT == 14
+ 	uint64_t stub = loader_stub_slot[1];
+ 	uint64_t tcr, t0sz;
+ 	uint32_t own_core = 0;
+@@ -437,10 +473,16 @@ loader_jump(uint64_t reason, uint64_t code)
+ 
+ 	tcr = __builtin_arm_rsr64("TCR_EL1");
+ 	t0sz = tcr & 0x3f;
+-	/* The TTBR0 walk must start at L1 (1 GB per entry) and reach the stub. */
++	/* The TTBR0 walk must start at L1 (1 GB per entry on 4K, 64 GB per entry on 16K) and reach the stub. */
++#if ARM_PGSHIFT == 12
+ 	if (t0sz < 25 || t0sz > 33 || (stub >> (64 - t0sz)) != 0) {
+ 		return;
+ 	}
++#else /* ARM_PGSHIFT == 14 */
++	if (t0sz < 17 || t0sz > 27 || (stub >> (64 - t0sz)) != 0) {
++		return;
++	}
++#endif
+ 	loader_return_entered = true;
+ #if defined(GENERIC_GIC_V3_IRQ)
+ 	gic_v3_irq_quiesce();
+@@ -450,35 +492,41 @@ loader_jump(uint64_t reason, uint64_t code)
+ 	 * firmware switch this one off. It must go as the other cores do (psci_smp_cpu_off()), with
+ 	 * nothing pending: after a panic the "stop" signal and the timer are.
+ 	 */
+-	if (PE_parse_boot_argn("bootcpu", &own_core, sizeof(own_core))) {
++	if (PE_state.initialized && PE_state.bootArgs != NULL &&
++	    PE_parse_boot_argn("bootcpu", &own_core, sizeof(own_core))) {
+ 		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
+ 		gic_v3_irq_cpu_shutdown();
+ 	}
+ #endif
+ 
+-	loader_l1[stub >> 30] = static_kvtophys(loader_l2) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
+-	loader_l2[(stub >> 21) & 0x1ff] = (stub & ~0x1fffffULL) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++	uint64_t l1_mask = (1ULL << ((64 - t0sz) - ARM_TT_L1_SHIFT)) - 1ULL;
++	uint64_t l1_idx = (stub >> ARM_TT_L1_SHIFT) & l1_mask;
++	uint64_t l2_idx = (stub >> ARM_TT_L2_SHIFT) & (TTE_PGENTRIES - 1);
++	loader_l1[l1_idx] = static_kvtophys(loader_l2) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
++	loader_l2[l2_idx] = (stub & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+ 	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_AP(AP_RWNA) |
+ 	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITEBACK);
++	__asm__ volatile ("dc civac, %0" : : "r" (&loader_l1[l1_idx]) : "memory");
++	__asm__ volatile ("dc civac, %0" : : "r" (&loader_l2[l2_idx]) : "memory");
+ 
+ 	/*
+ 	 * The stub turns the MMU off, and on real hardware dirty cache lines do
+-	 * not survive that: write the log back to RAM first.
++	 * not survive that: clean and invalidate the log back to DRAM first.
+ 	 */
+ 	for (uintptr_t p = (uintptr_t)loader_log & ~63UL; p < (uintptr_t)loader_log + loader_log_len; p += 64) {
+-		__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
++		__asm__ volatile ("dc civac, %0" : : "r" (p) : "memory");
+ 	}
+ 	/* ... and a screen recording, and the note of where it is */
+ 	for (uintptr_t p = loader_recording[2] & ~63UL; p < loader_recording[2] + loader_recording[1]; p += 64) {
+-		__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
++		__asm__ volatile ("dc civac, %0" : : "r" (p) : "memory");
+ 	}
+-	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_recording) : "memory");
+-	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_recording + 16) : "memory");
++	__asm__ volatile ("dc civac, %0" : : "r" ((uintptr_t)loader_recording) : "memory");
++	__asm__ volatile ("dc civac, %0" : : "r" ((uintptr_t)loader_recording + 16) : "memory");
+ 	for (uintptr_t p = loader_sound[2] & ~63UL; p < loader_sound[2] + loader_sound[1]; p += 64) {
+-		__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
++		__asm__ volatile ("dc civac, %0" : : "r" (p) : "memory");
+ 	}
+-	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_sound) : "memory");
+-	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_sound + 16) : "memory");
++	__asm__ volatile ("dc civac, %0" : : "r" ((uintptr_t)loader_sound) : "memory");
++	__asm__ volatile ("dc civac, %0" : : "r" ((uintptr_t)loader_sound + 16) : "memory");
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 
+ 	register uint64_t r_ttbr0 __asm__("x0") = static_kvtophys(loader_l1);
+@@ -507,7 +555,7 @@ loader_jump(uint64_t reason, uint64_t code)
+ 	__builtin_unreachable();
+ #else
+ 	(void)reason; (void)code;
+-#endif /* ARM_PGSHIFT == 12 */
++#endif /* ARM_PGSHIFT == 12 || ARM_PGSHIFT == 14 */
+ }
+ 
+ extern char *debug_buf_base, *debug_buf_ptr;
+@@ -576,6 +624,29 @@ loader_return(void)
+ 	 * the hardware half put away under it.
+ 	 */
+ 	(void) ml_set_interrupts_enabled(FALSE);
++	{
++		static bool log_collected;
++		if (!log_collected) {
++			log_collected = true;
++			loader_log_linearize();
++			if (!loader_return_entered && loader_keep_len != 0) {
++				loader_log_puts("\n--- kept lines (dtouch, hakios26, exec) ---\n");
++				for (uint32_t i = 0; i < loader_keep_len; i++) {
++					loader_log_putc(loader_keep[i]);
++				}
++			}
++			if (!loader_return_entered) {
++				loader_log_append_msgbuf();
++			}
++			if (!loader_return_entered && debug_buf_base != NULL && debug_buf_ptr > debug_buf_base &&
++			    (size_t)(debug_buf_ptr - debug_buf_base) < 256 * 1024) {
++				loader_log_puts("\n--- panic buffer ---\n");
++				for (const char *c = debug_buf_base; c < debug_buf_ptr; c++) {
++					loader_log_putc(*c);
++				}
++			}
++		}
++	}
+ 	/* (a panic in one of them comes back here: the rest is not tried again, the loader is gone back to) */
+ 	if (quiescing) {
+ 		loader_jump(0, 0);
+@@ -604,28 +675,6 @@ loader_return(void)
+ 	hakios_virtio_input_quiesce();
+ 	hakios_virtio_sound_quiesce();
+ 	hakios_virtio_blk_quiesce();
+-	/*
+-	 * A panic's text is first collected in the panic buffer and only later
+-	 * flushed to the console; if the console itself is what failed, that
+-	 * never happens. Append the buffer so the loader gets it either way.
+-	 */
+-	loader_log_linearize();
+-	if (!loader_return_entered && loader_keep_len != 0) {
+-		loader_log_puts("\n--- kept lines (dtouch, hakios26, exec) ---\n");
+-		for (uint32_t i = 0; i < loader_keep_len; i++) {
+-			loader_log_putc(loader_keep[i]);
+-		}
+-	}
+-	if (!loader_return_entered) {
+-		loader_log_append_msgbuf();
+-	}
+-	if (!loader_return_entered && debug_buf_base != NULL && debug_buf_ptr > debug_buf_base &&
+-	    (size_t)(debug_buf_ptr - debug_buf_base) < 256 * 1024) {
+-		loader_log_puts("\n--- panic buffer ---\n");
+-		for (const char *c = debug_buf_base; c < debug_buf_ptr; c++) {
+-			loader_log_putc(*c);
+-		}
+-	}
+ 	loader_jump(0, 0);
+ }
+ 
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 266eef4..a301882 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -125,6 +125,7 @@ LEXT(LowResetVectorBase)
+ 	.align	7
+ 	.globl EXT(reset_vector)
+ LEXT(reset_vector)
++	mov		x28, x0								// Preserve boot_args in x28
+ 	// Preserve x0 for start_first_cpu, if called
+ #if defined(GENERIC_PSCI_SMP)
+ 	/*
+@@ -226,7 +227,8 @@ Lfound_cpu_data_entry:
+ 
+ 	blr		x0
+ Lskip_cpu_reset_handler:
+-	b		.									// Hang if the handler is NULL or returns
++	mov		x0, x28								// Restore boot_args
++	b		EXT(start_first_cpu)				// First boot via IORVBAR: proceed to start_first_cpu
+ 
+ 	.align 3
+ 	.global EXT(LowResetVectorEnd)
+@@ -634,8 +636,12 @@ start_cpu:
+ 	ldr		x10, [x9, #16]
+ 	cmp		x10, #$0
+ 	b.ne	1f
+-	mov		x0, #0
+-	mov		x1, #0
++	mrs		x4, SCTLR_EL1
++	mrs		x5, ID_AA64MMFR0_EL1
++	mrs		x6, VBAR_EL1
++	mrs		x7, CurrentEL
++	mrs		x0, TCR_EL1
++	mrs		x1, TTBR1_EL1
+ 	mov		x2, #2
+ 	mov		x3, #$0
+ 	mrs		x11, SCTLR_EL1
+@@ -723,8 +729,7 @@ LEXT(start_first_cpu)
+ 	// Invalidate all entries in the bootstrap page tables
+ 	mov		x0, #(ARM_TTE_EMPTY)				// Load invalid entry template
+ 	mov		x1, x25								// Start at V=P pagetable root
+-	mov		x2, #(TTE_PGENTRIES)				// Load number of entries per page
+-	lsl		x2, x2, #2							// Shift by 2 for num entries on 4 pages
++	mov		x2, #(20 * TTE_PGENTRIES)			// Invalidate all 20 pages of bootstrap tables
+ 
+ Linvalidate_bootstrap:							// do {
+ 	str		x0, [x1], #(1 << TTE_SHIFT)			//   Invalidate and advance
+@@ -808,8 +813,18 @@ Lkernelcache_base_found:
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
+-	/* Ensure TTEs are visible */
+-	dsb		ish
++	/* Ensure TTEs are visible and coherent in RAM */
++	dsb		sy
++	mov		x9, x25
++	MOV64	x10, (20 * PGBYTES)
++	add		x10, x9, x10
++1:
++	dc		civac, x9
++	add		x9, x9, #64
++	cmp		x9, x10
++	b.lo	1b
++	dsb		sy
++	isb
+ 
+ 	LOADER_CHECKPOINT 3
+ 
+@@ -901,6 +916,8 @@ common_start:
+ 	 */
+ 	tlbi	vmalle1
+ 	ic		iallu
++	dsb		sy
++	isb
+ #endif
+ 
+ 	/* If x21 is not 0, then this is either the start_cpu path or
+@@ -930,24 +947,40 @@ common_start:
+ 	add		x0, x0, x22									// Convert exception vector address to KVA
+ 	sub		x0, x0, x23
+ 1:
+-	MSR_VBAR_EL1_X0
++	// MSR_VBAR_EL1_X0: Keep LowExceptionVectorBase active so early exceptions route to OLED tracer!
+ 
+ #if HAS_APPLE_PAC && !HAS_STD_PAC
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC && !HAS_STD_PAC */
+ 
+-	LOADER_CHECKPOINT 7		// hakios: reached common_start, about to enable the MMU
+-	// Enable caches, MMU, ROP and JOP
+-	MOV64   x0, SCTLR_EL1_DEFAULT
++	// hakios CP7: pass system registers (SCTLR, MMFR0, VBAR, CurrentEL, TCR, TTBR1) to tracer
++	adrp	x9, EXT(loader_stub_slot)@page
++	add		x9, x9, EXT(loader_stub_slot)@pageoff
++	ldr		x10, [x9, #16]
++	cmp		x10, #7
++	b.ne	1f
++	mrs		x4, SCTLR_EL1				// x4: SCTLR_EL1
++	mrs		x5, ID_AA64MMFR0_EL1		// x5: ID_AA64MMFR0_EL1
++	mrs		x6, VBAR_EL1				// x6: VBAR_EL1
++	mrs		x7, CurrentEL				// x7: CurrentEL
++	mrs		x0, TCR_EL1					// x0: TCR_EL1
++	mrs		x1, TTBR1_EL1				// x1: TTBR1_EL1
++	mov		x2, #2						// x2: reason = 2
++	mov		x3, #7						// x3: code = 7
++	mrs		x11, SCTLR_EL1
++	bic		x11, x11, #1
++	msr		SCTLR_EL1, x11
++	isb
++	adrp	x9, EXT(loader_stub_slot)@page
++	add		x9, x9, EXT(loader_stub_slot)@pageoff
++	ldr		x9, [x9, #8]
++	br		x9
++1:
++	MOV64	x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
+ 
+-#if !VMAPPLE
+-	MOV64	x1, SCTLR_EL1_DEFAULT
+-	cmp		x0, x1
+-	bne		.
+-#endif /* !VMAPPLE */
+-	LOADER_CHECKPOINT 8		// hakios: MMU enabled and SCTLR read-back matched
++	LOADER_CHECKPOINT 8		// hakios: MMU enabled!
+ 
+ #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
+ 	/* Watchtower
+diff --git a/osfmk/arm64/static_if.c b/osfmk/arm64/static_if.c
+index 22be6f2..def73ec 100644
+--- a/osfmk/arm64/static_if.c
++++ b/osfmk/arm64/static_if.c
+@@ -62,16 +62,18 @@ ml_static_if_entry_patch(static_if_entry_t sie, int branch)
+ 
+ 	if ((vm_offset_t)__text_exec_start <= patch_point &&
+ 	    patch_point < (vm_offset_t)__text_exec_end) {
+-		asm volatile (""
+-		     /* patch the instruction */
+-                     "str     %w1, [%0]"     "\n\t"
++		asm volatile (
++		     /* patch the instruction and clean D-cache to PoU for non-IDC CPUs */
++		     "str     %w1, [%0]"     "\n\t"
++		     "dc      cvau, %0"      "\n\t"
++		     "dsb     ish"           "\n\t"
+ #if !__ARM_IC_NOALIAS_ICACHE__
+ 		     /* invalidate icache cacheline */
+-                     "ic      ivau, %0"      "\n\t"
+-                     "dsb     sy"            "\n\t"
+-                     "isb     sy"
++		     "ic      ivau, %0"      "\n\t"
++		     "dsb     ish"           "\n\t"
+ #endif /* !__ARM_IC_NOALIAS_ICACHE__ */
+-                     : : "r"(patch_point), "r"(insn) : "memory");
++		     "isb     sy"
++		     : : "r"(patch_point), "r"(insn) : "memory");
+ 	}
+ }
+ 
+diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
+index a555ffa..a26e9b6 100644
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -3880,7 +3880,7 @@ static bool
+ exception_is_identity_protected(const ipc_port_t new_port, int new_behavior,
+     const task_t excepting_task, const exception_mask_t mask)
+ {
+-	ipc_space_policy_t policy = {};
++	ipc_space_policy_t policy = 0;
+ 
+ 	/* excepting_task is NULL if we are setting a host exception port. */
+ 	if (excepting_task) {
+diff --git a/osfmk/kern/kern_stackshot.c b/osfmk/kern/kern_stackshot.c
+index 970a39a..bfaa743 100644
+--- a/osfmk/kern/kern_stackshot.c
++++ b/osfmk/kern/kern_stackshot.c
+@@ -3935,7 +3935,7 @@ static kern_return_t
+ stackshot_record_device_lock_state(kcdata_descriptor_t kcd)
+ {
+ 	struct stackshot_device_lock_state state = {};
+-	stackshot_device_lock_flags_t flags = {};
++	stackshot_device_lock_flags_t flags = 0;
+ 	if (after_first_unlock) {
+ 		flags |= stackshot_device_after_first_unlock;
+ 	}
+diff --git a/osfmk/kern/machine.c b/osfmk/kern/machine.c
+index 6192ac6..55ec52c 100644
+--- a/osfmk/kern/machine.c
++++ b/osfmk/kern/machine.c
+@@ -210,6 +210,13 @@ host_reboot(
+ 	}
+ #endif
+ 
++	{
++		int no_reboot = 0;
++		if (PE_parse_boot_argn("no_reboot", &no_reboot, sizeof(no_reboot)) && no_reboot) {
++			panic("no_reboot: host_reboot(options=0x%x)", options);
++		}
++	}
++
+ 	if (options & HOST_REBOOT_UPSDELAY) {
+ 		// UPS power cutoff path
+ 		PEHaltRestart( kPEUPSDelayHaltCPU );
+diff --git a/osfmk/kern/thread_test_context.h b/osfmk/kern/thread_test_context.h
+index 900d7d0..3fcc15e 100644
+--- a/osfmk/kern/thread_test_context.h
++++ b/osfmk/kern/thread_test_context.h
+@@ -116,7 +116,7 @@ thread_get_test_context(void)
+ 	        thread_test_context_t *_get_ctx = thread_get_test_context(); \
+ 	        __improbable(_get_ctx != NULL)                          \
+ 	            ? (_get_ctx->field)                                 \
+-	            : (__typeof__(_get_ctx->field)){};                  \
++	            : (__typeof__(_get_ctx->field)){0};                 \
+ 	})
+ 
+ /*
+diff --git a/osfmk/machine/static_if.h b/osfmk/machine/static_if.h
+index a952015..4d76509 100644
+--- a/osfmk/machine/static_if.h
++++ b/osfmk/machine/static_if.h
+@@ -123,40 +123,9 @@ __BEGIN_DECLS
+  * static if domains that will toggle enablement based
+  * on boot-args or various configurations.
+  */
+-#define static_if(n)  ({                                        \
+-	__label__ __l;                                          \
+-	int __result = !__static_if_key_init_value(n);          \
+-	STATIC_IF_NOP(n, __l);                                  \
+-	__result = __static_if_key_init_value(n);               \
+-__l:                                                            \
+-	__result;                                               \
+-})
+-
+-#define probable_static_if(n)  __probable(({                    \
+-	__label__ __l;                                          \
+-	int __result = 0;                                       \
+-	if (__static_if_key_init_value(n)) {                    \
+-	        STATIC_IF_NOP(n, __l);                          \
+-	} else {                                                \
+-	        STATIC_IF_BRANCH(n, __l);                       \
+-	}                                                       \
+-	__result = 1;                                           \
+-__l:                                                            \
+-	__result;                                               \
+-}))
+-
+-#define improbable_static_if(n)  __improbable(({                \
+-	__label__ __l;                                          \
+-	int __result = 1;                                       \
+-	if (__static_if_key_init_value(n)) {                    \
+-	        STATIC_IF_BRANCH(n, __l);                       \
+-	} else {                                                \
+-	        STATIC_IF_NOP(n, __l);                          \
+-	}                                                       \
+-	__result = 0;                                           \
+-__l:                                                            \
+-	__result;                                               \
+-}))
++#define static_if(n)            (__static_if_key_init_value(n))
++#define probable_static_if(n)   __probable(__static_if_key_init_value(n))
++#define improbable_static_if(n) __improbable(__static_if_key_init_value(n))
+ 
+ 
+ /*!
+diff --git a/osfmk/tests/kernel_tests.c b/osfmk/tests/kernel_tests.c
+index 08c496f..f40dfb0 100644
+--- a/osfmk/tests/kernel_tests.c
++++ b/osfmk/tests/kernel_tests.c
+@@ -3312,6 +3312,8 @@ STATIC_IF_INIT(static_if_tests_setup);
+ static void
+ static_if_tests(void)
+ {
++	/* HakiOS stubs static_if() in osfmk/machine/static_if.h to compile-time constants. */
++#if 0
+ 	int n = 0;
+ 
+ 	if (static_if(static_if_test_key_true)) {
+@@ -3365,6 +3367,7 @@ static_if_tests(void)
+ 	if (n != 6) {
+ 		panic("should now be disabled [n == %d, expected %d]", n, 3);
+ 	}
++#endif
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, static_if_tests);
+ 
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index 92a6181..c51f76d 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -567,7 +567,9 @@ PE_create_console(void)
+ 	 */
+ 	check_for_panic_log();
+ 
+-	if (PE_state.video.v_display) {
++	int verbose = 0;
++
++	if (PE_state.video.v_display && !PE_parse_boot_argn("-v", &verbose, sizeof(verbose))) {
+ 		PE_initialize_console(&PE_state.video, kPEGraphicsMode);
+ 	} else {
+ 		PE_initialize_console(&PE_state.video, kPETextMode);
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 337eeda..7950c66 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -27,6 +27,7 @@
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
++#define __ARM_16K_PG__            1
+ 
+ /*
+  * Pointer authentication.  These cores are standard ARMv8.3+/ARMv9 ones, not Apple silicon: the

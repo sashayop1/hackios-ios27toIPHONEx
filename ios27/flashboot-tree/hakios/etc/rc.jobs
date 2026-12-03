@@ -1,0 +1,9 @@
+/hakios/bin/var_store watch &
+# iOS 26/27: towards SpringBoard
+/bin/ps -A
+# (with wifi=1: en0 configured by configd's own Wi-Fi service, or else DHCP asked for it; without, nothing)
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/bin/ps -A
+/hakios/bin/net_test waitaddr en0 60
+/bin/ps -A

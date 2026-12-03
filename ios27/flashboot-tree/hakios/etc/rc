@@ -1,0 +1,3 @@
+# Experiment: hand process 1 over to the real Darwin launchd.
+/hakios/bin/watch_boot &
+exec /sbin/launchd.darwin

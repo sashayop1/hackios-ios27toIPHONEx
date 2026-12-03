@@ -1,0 +1,25 @@
+# Large images & build artifacts (exceed GitHub 100 MB limit)
+ios27/system27-prune.apfs
+ios27/flashboot.apfs.bak
+ios27/dyld-strip/
+ios27/*.log
+ios27/touch_cmd.txt
+ios27/ipsw/
+*.ipsw
+*.dmg
+*.tar*
+*.zip
+
+# Nested git repositories / SDKs / toolchains / build outputs
+repo/
+xnu-12377-hakios/
+xnu-12377-hakios-deps/
+yigitzra1n/
+sdk/
+sdk_fix/
+gawk-5.3.0/
+local/
+bin/
+.DS_Store
+__pycache__/
+*.o

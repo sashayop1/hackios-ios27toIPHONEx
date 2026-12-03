@@ -1,0 +1,14 @@
+/dts-v1/;
+
+// Apple iPhone X (D221AP): booted via PongoOS + HakiOS helper.
+/ {
+	name = "apple-d221";
+	description = "Apple iPhone X (D221AP)";
+	soc = "apple-t8015";
+
+	features = <>;
+
+	backlight {
+		type = "soft";
+	};
+};
