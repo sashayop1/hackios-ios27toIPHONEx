@@ -14605,3 +14605,4 @@ d	755	0	0	/private/var/preferences/FeatureFlags/Domain
 f	644	0	0	/private/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist	/var/preferences/FeatureFlags/Domain/MobileTimerFlags.plist
 d	755	501	501	/private/var/mobile/Library/CoreDuet
 d	755	501	501	/private/var/mobile/Library/CoreDuet/Knowledge
+d	1777	0	0	/private/var/db/hakios-metal-cache

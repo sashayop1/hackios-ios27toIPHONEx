@@ -70,10 +70,10 @@ index b64a50a..2da17cb 100644
  fi
  export IOS OBJ BOARD LDID US SDK
 diff --git a/init/init.c b/init/init.c
-index 5e5bf7b..25d8700 100644
+index 3215a55..252aa49 100644
 --- a/init/init.c
 +++ b/init/init.c
-@@ -1028,7 +1028,7 @@ static int host_rtc_offset_known;
+@@ -1172,7 +1172,7 @@ mount_var_apfs(void)
  static void
  mount_writable(void)
  {
@@ -82,7 +82,7 @@ index 5e5bf7b..25d8700 100644
  	static const char *const markers[] = { "/private/var/db/diagnostics/.migrated",
  		                               "/private/var/db/diagnostics/timesync/.migrated", "/private/var/db/uuidtext/.migrated" };
  	int ok, fd, made = 0, files = 0;
-@@ -1044,7 +1044,7 @@ mount_writable(void)
+@@ -1193,7 +1193,7 @@ mount_writable(void)
  
  	/* the directories of the data volume, as listed in the template that ships with Darwin (darwin165/mkvarskel.py) */
  	read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton));
@@ -91,7 +91,7 @@ index 5e5bf7b..25d8700 100644
  		char *end = strchr(line, '\n'), *f[6];
  		int count;
  
-@@ -1054,15 +1054,13 @@ mount_writable(void)
+@@ -1203,15 +1203,13 @@ mount_writable(void)
  		count = split_tabs(line, f, 6);
  		if (count == 5 && f[0][0] == 'd') {
  			int mode = (int)parse_number(f[1], 8);
@@ -111,7 +111,7 @@ index 5e5bf7b..25d8700 100644
  		} else if (count == 3 && f[0][0] == 'l') {
  			symlink(f[1], f[2]);
  		} else if (count == 6 && f[0][0] == 'f') {
-@@ -1078,6 +1076,8 @@ mount_writable(void)
+@@ -1230,6 +1228,8 @@ mount_writable(void)
  		}
  		line = end + 1;
  	}
@@ -141,7 +141,7 @@ index 48909e5..f131582 100644
  	return 1;
  }
 diff --git a/kernel/build.sh b/kernel/build.sh
-index 7322d7f..1b29d34 100755
+index 942958a..980cd02 100755
 --- a/kernel/build.sh
 +++ b/kernel/build.sh
 @@ -41,7 +41,7 @@ if [ "$HOST_OS" = Darwin ]; then
@@ -293,7 +293,7 @@ index 4e8086d..1f64ed7 100755
  	log "building unifdef"
  	# its makefile takes the version from the git history; any text will do
 diff --git a/kernel/host/xnu-clang b/kernel/host/xnu-clang
-index d0f5583..4d8bb3c 100755
+index 50c1d07..c077711 100755
 --- a/kernel/host/xnu-clang
 +++ b/kernel/host/xnu-clang
 @@ -14,6 +14,9 @@ args=()

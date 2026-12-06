@@ -26,6 +26,8 @@ lib.libusb_control_transfer.argtypes = [
 lib.libusb_control_transfer.restype = ctypes.c_int
 lib.libusb_clear_halt.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
 lib.libusb_clear_halt.restype = ctypes.c_int
+lib.libusb_reset_device.argtypes = [ctypes.c_void_p]
+lib.libusb_reset_device.restype = ctypes.c_int
 lib.libusb_bulk_transfer.argtypes = [
     ctypes.c_void_p, ctypes.c_uint8, ctypes.c_char_p, ctypes.c_int,
     ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
@@ -190,7 +192,7 @@ res_kload = cmd("kload", timeout=15.0)
 print(f"[+] kload response:\n{res_kload}")
 
 # 5. Set xargs
-boot_args = "-v debug=0x14e cpus=1 gpu=0 backlight=0 waitstack=1 no_reboot=1 rd=md0 root_apfs=ublk0 exec_swap=fsck:/hakios/bin/true,seputil:/hakios/bin/seputil,init_data_protection:/hakios/bin/seputil,mount:/hakios/bin/mount,tzinit:/hakios/bin/tzinit amfi_get_out_of_my_way=1 cs_enforcement_disable=1 launchd_unsecure_cache=1"
+boot_args = "-v debug=0x14e cpus=1 gpu=0 backlight=0 fb_filter=0 waitstack=1 no_reboot=1 rd=md0 root_apfs=ublk0 exec_swap=fsck:/hakios/bin/true,seputil:/hakios/bin/seputil,init_data_protection:/hakios/bin/seputil,mount:/hakios/bin/mount,tzinit:/hakios/bin/tzinit amfi_get_out_of_my_way=1 cs_enforcement_disable=1 launchd_unsecure_cache=1"
 print(f"[*] Setting boot arguments: {boot_args}")
 res_xargs = cmd(f"xargs {boot_args}")
 print(f"[+] xargs response:\n{res_xargs}")
@@ -228,16 +230,36 @@ img_size = os.path.getsize(img_path)
 nblks = img_size // 512
 print(f"[*] Waiting for iPhone X UBLK USB device (0x1209:0x7580) for {img_path} ({nblks} sectors)...")
 
-udev = None
-for _ in range(120):
-    cand = lib.libusb_open_device_with_vid_pid(ctx, 0x1209, 0x7580)
-    if cand:
-        rc = lib.libusb_claim_interface(cand, 0)
-        if rc == 0:
-            udev = cand
-            break
-        lib.libusb_close(cand)
+def claim_ublk(ctx, max_tries=120):
+    for _ in range(max_tries):
+        cand = lib.libusb_open_device_with_vid_pid(ctx, 0x1209, 0x7580)
+        if cand:
+            rc = lib.libusb_claim_interface(cand, 0)
+            if rc == 0:
+                return cand
+            lib.libusb_close(cand)
+        time.sleep(0.25)
+    return None
+
+def recover_ublk(ctx, udev, reason, err_rc, hard_reset=False):
+    print(f"\n[!] UBLK {reason} (rc={err_rc}) after {reqs} reqs ({total_bytes / 1024 / 1024:.2f} MB) - recovering...")
+    if udev and not hard_reset and err_rc in (-9, -1):
+        ch_rc = lib.libusb_clear_halt(udev, 0x02)
+        if ch_rc == 0:
+            time.sleep(0.05)
+            return udev
+    if udev:
+        if hard_reset:
+            lib.libusb_reset_device(udev)
+        lib.libusb_release_interface(udev, 0)
+        lib.libusb_close(udev)
     time.sleep(0.25)
+    new_udev = claim_ublk(ctx, max_tries=240)
+    if new_udev:
+        print("[+] UBLK USB link recovered!")
+    return new_udev
+
+udev = claim_ublk(ctx, max_tries=120)
 
 if not udev:
     print("[!] Timed out waiting to claim 0x1209:0x7580.")
@@ -259,7 +281,7 @@ def send_touch(req, wval, widx):
 
 dt_chunks = []
 off = 0
-while off < 4096:
+while off < 8192:
     drc = lib.libusb_control_transfer(udev, 0xC0, 0x5C, off, 0, log_buf, 512, 500)
     if drc > 0:
         dt_chunks.append(log_buf.raw[:drc])
@@ -271,17 +293,20 @@ if dt_chunks:
         dtf.write(b"".join(dt_chunks))
     print(f"[+] Saved ios27/dt_probe.txt ({off} bytes)")
 
+err_streak = 0
 with open(img_path, "rb") as f, open("ios27/ublk_console.log", "wb") as logf:
     while True:
         now = time.time()
         if now - last_log_poll >= 0.25:
             last_log_poll = now
-            while True:
-                lrc = lib.libusb_control_transfer(udev, 0xC0, 0x57, 0, 0, log_buf, 512, 500)
+            for _ in range(16):
+                lrc = lib.libusb_control_transfer(udev, 0xC0, 0x57, 0, 0, log_buf, 512, 1000)
                 if lrc > 0:
                     chunk = log_buf.raw[:lrc]
                     logf.write(chunk)
                     logf.flush()
+                    if lrc < 512:
+                        break
                 else:
                     break
             if os.path.exists(touch_cmd_path):
@@ -320,10 +345,16 @@ with open(img_path, "rb") as f, open("ios27/ublk_console.log", "wb") as logf:
                     print(f"\n[!] touch_cmd error: {e}")
         rc = lib.libusb_control_transfer(udev, 0xC0, 0x56, 0, 0, req_buf, 24, 2000)
         if rc == -7:
+            err_streak = 0
             continue
         if rc < 0:
-            print(f"\n[*] UBLK link ended (rc={rc}) after {reqs} reqs ({total_bytes / 1024 / 1024:.2f} MB)")
-            break
+            err_streak += 1
+            udev = recover_ublk(ctx, udev, "EP0 poll error", rc, hard_reset=(err_streak >= 3 or rc == -4))
+            if not udev:
+                print(f"\n[*] UBLK link lost permanently after {reqs} reqs ({total_bytes / 1024 / 1024:.2f} MB)")
+                break
+            continue
+        err_streak = 0
         if rc != 24:
             continue
         magic, op, lba, nbytes, _ = struct.unpack("<IIQII", req_buf.raw[:24])
@@ -343,8 +374,11 @@ with open(img_path, "rb") as f, open("ios27/ublk_console.log", "wb") as logf:
             dbuf = ctypes.create_string_buffer(data, nbytes)
             rc = lib.libusb_bulk_transfer(udev, 0x02, dbuf, nbytes, ctypes.byref(xfer), 5000)
             if rc != 0:
-                print(f"\n[!] UBLK READ reply failed at lba={lba} nbytes={nbytes}: rc={rc}")
-                break
+                udev = recover_ublk(ctx, udev, f"bulk READ error at lba={lba} nbytes={nbytes}", rc, hard_reset=True)
+                if not udev:
+                    print(f"\n[!] UBLK READ recovery failed at lba={lba} nbytes={nbytes}: rc={rc}")
+                    break
+                continue
             reqs += 1
             total_bytes += nbytes
             if reqs % 200 == 0 or reqs <= 5:
@@ -352,7 +386,8 @@ with open(img_path, "rb") as f, open("ios27/ublk_console.log", "wb") as logf:
                 sys.stdout.write(f"\r  [UBLK] {reqs} reqs, {total_bytes / 1024 / 1024:.1f} MB ({total_bytes / dt / 1024 / 1024:.2f} MB/s), last lba={lba}")
                 sys.stdout.flush()
 
-lib.libusb_release_interface(udev, 0)
-lib.libusb_close(udev)
+if udev:
+    lib.libusb_release_interface(udev, 0)
+    lib.libusb_close(udev)
 lib.libusb_exit(ctx)
 sys.exit(0)

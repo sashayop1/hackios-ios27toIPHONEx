@@ -85,10 +85,13 @@
 #define GRSTCTL_AHBIDLE         (1u << 31)
 
 #define GINTSTS_RXFLVL          (1u << 4)
+#define GINTSTS_ERLYSUSP        (1u << 10)
+#define GINTSTS_USBSUSP         (1u << 11)
 #define GINTSTS_USBRST          (1u << 12)
 #define GINTSTS_ENUMDONE        (1u << 13)
 #define GINTSTS_IEPINT          (1u << 18)
 #define GINTSTS_OEPINT          (1u << 19)
+#define GINTSTS_WKUPINT         (1u << 31)
 
 #define DCTL_SFTDISCON          (1u << 1)
 
@@ -98,6 +101,7 @@
 #define EPCTL_CNAK              (1u << 26)
 #define EPCTL_SNAK              (1u << 27)
 #define EPCTL_SETD0PID          (1u << 28)
+#define EPCTL_EPDIS             (1u << 30)
 #define EPCTL_EPENA             (1u << 31)
 
 #define DIEPINT_XFERCOMPL       (1u << 0)
@@ -165,7 +169,7 @@ static const uint8_t dev_desc[18] = {
 	1                       /* bNumConfigurations */
 };
 
-static char dt_probe_buf[4096];
+static char dt_probe_buf[8192];
 static uint32_t dt_probe_len;
 static vm_offset_t gpio_base;
 static uint8_t gpio_snap[256];
@@ -284,6 +288,30 @@ dwc2_read_fifo_bytes(void *dst, uint32_t len, uint32_t cap)
 }
 
 static void
+dwc2_abort_ep0_in(void)
+{
+	uint32_t t;
+
+	if (dwc2_rd(DWC2_DIEPCTL(0)) & EPCTL_EPENA) {
+		dwc2_wr(DWC2_DIEPCTL(0), EPCTL_EPDIS | EPCTL_SNAK);
+		for (t = 0; t < 10000; t++) {
+			if ((dwc2_rd(DWC2_DIEPCTL(0)) & EPCTL_EPENA) == 0) {
+				break;
+			}
+			delay(1);
+		}
+	}
+	dwc2_wr(DWC2_GRSTCTL, GRSTCTL_TXFFLSH);
+	for (t = 0; t < 10000; t++) {
+		if ((dwc2_rd(DWC2_GRSTCTL) & GRSTCTL_TXFFLSH) == 0) {
+			break;
+		}
+		delay(1);
+	}
+	dwc2_wr(DWC2_DIEPINT(0), 0xFFFFFFFFu);
+}
+
+static void
 dwc2_ep0_send(const void *data, uint32_t len)
 {
 	const uint8_t *p = (const uint8_t *)data;
@@ -292,15 +320,19 @@ dwc2_ep0_send(const void *data, uint32_t len)
 	do {
 		uint32_t chunk = len - off;
 		uint32_t t;
+		boolean_t done = false;
 
 		if (chunk > 64u) {
 			chunk = 64u;
 		}
-		for (t = 0; t < 100000; t++) {
+		for (t = 0; t < 50000; t++) {
 			if ((dwc2_rd(DWC2_DIEPCTL(0)) & EPCTL_EPENA) == 0) {
 				break;
 			}
 			delay(1);
+		}
+		if (dwc2_rd(DWC2_DIEPCTL(0)) & EPCTL_EPENA) {
+			dwc2_abort_ep0_in();
 		}
 		dwc2_wr(DWC2_DIEPINT(0), 0xFFFFFFFFu);
 		dwc2_wr(DWC2_DIEPTSIZ(0), (1u << 19) | chunk);
@@ -312,12 +344,17 @@ dwc2_ep0_send(const void *data, uint32_t len)
 		for (t = 0; t < 200000; t++) {
 			if (dwc2_rd(DWC2_DIEPINT(0)) & DIEPINT_XFERCOMPL) {
 				dwc2_wr(DWC2_DIEPINT(0), DIEPINT_XFERCOMPL);
+				done = true;
 				break;
 			}
 			if (dwc2_rd(DWC2_GINTSTS) & GINTSTS_USBRST) {
 				return;
 			}
 			delay(1);
+		}
+		if (!done) {
+			dwc2_abort_ep0_in();
+			return;
 		}
 		off += chunk;
 	} while (off < len);
@@ -478,12 +515,26 @@ dwc2_poll_events(void)
 {
 	uint32_t gint = dwc2_rd(DWC2_GINTSTS);
 
+	if (gint & (GINTSTS_ERLYSUSP | GINTSTS_USBSUSP | GINTSTS_WKUPINT)) {
+		uint32_t clr = gint & (GINTSTS_ERLYSUSP | GINTSTS_USBSUSP | GINTSTS_WKUPINT);
+		dwc2_wr(DWC2_GINTSTS, clr);
+		if (gint & GINTSTS_USBSUSP) {
+			printf("ublk: usb suspend gint=0x%08x dsts=0x%08x\n",
+			    gint, dwc2_rd(DWC2_DSTS));
+		}
+	}
+
 	if (gint & GINTSTS_USBRST) {
 		dwc2_wr(DWC2_GINTSTS, GINTSTS_USBRST);
+		printf("ublk: usb reset gen=%u\n", usb_generation + 1);
 		usb_configured = false;
 		usb_reset_seen = true;
 		usb_generation++;
 		setup_ready = false;
+		ep0_req_ready = false;
+		rx_buf = NULL;
+		rx_want = 0;
+		rx_got = 0;
 		dwc2_wr(DWC2_DCFG, dwc2_rd(DWC2_DCFG) & ~(0x7Fu << 4));
 		dwc2_wr(DWC2_DOEPCTL(0), EPCTL_SNAK);
 		dwc2_wr(DWC2_DOEPCTL(2), EPCTL_SNAK);
@@ -515,6 +566,7 @@ dwc2_poll_events(void)
 				dwc2_read_fifo_bytes(NULL, bcnt, 0);
 			}
 		} else if (pktsts == 4u && ep == 0u) {
+			dwc2_wr(DWC2_DOEPINT(0), (1u << 3));
 			if (setup_ready) {
 				setup_ready = false;
 				dwc2_handle_setup();
@@ -678,6 +730,7 @@ ublk_usb_read_range(uint64_t offset, void *dst, size_t len)
 	while (done < len) {
 		size_t chunk = len - done;
 		struct ublk_req_wire req;
+		int err = EIO;
 
 		if (chunk > UBLK_MAX_XFER) {
 			chunk = UBLK_MAX_XFER;
@@ -688,8 +741,23 @@ ublk_usb_read_range(uint64_t offset, void *dst, size_t len)
 		req.nbytes = (uint32_t)chunk;
 		req.reserved = 0;
 
-		if (dwc2_send_req_wait_out(&req, p + done, (uint32_t)chunk) != 0) {
-			return EIO;
+		for (uint32_t attempt = 0; attempt < 4; attempt++) {
+			for (uint32_t wait_ms = 0; !usb_configured && wait_ms < 5000; wait_ms++) {
+				dwc2_poll_events();
+				IOSleep(1);
+			}
+			if (usb_configured &&
+			    dwc2_send_req_wait_out(&req, p + done, (uint32_t)chunk) == 0) {
+				err = 0;
+				break;
+			}
+			printf("ublk: retry read lba=%llu try=%u usb=%d gen=%u\n",
+			    (unsigned long long)req.lba, attempt + 1u,
+			    (int)usb_configured, usb_generation);
+			IOSleep(10);
+		}
+		if (err != 0) {
+			return err;
 		}
 		done += chunk;
 	}
@@ -752,40 +820,18 @@ ublk_thread(__unused void *arg, __unused wait_result_t wr_res)
 
 		dwc2_poll_events();
 
-		if (gpio_base != 0 && (loop_cnt % 4096u) == 0u) {
-			for (uint32_t p = 0; p < 256u; p++) {
-				uint32_t v = *(volatile uint32_t *)(gpio_base + p * 4u);
+		if (aop_gpio_base != 0 && (loop_cnt % 2048u) == 0u) {
+			for (uint32_t p = 0; p < 128u; p++) {
+				uint32_t v = *(volatile uint32_t *)(aop_gpio_base + p * 4u);
 				uint8_t b = (uint8_t)(v & 1u);
 				if (!gpio_snap_init) {
 					gpio_snap[p] = b;
 				} else if (gpio_snap[p] != b) {
 					gpio_snap[p] = b;
-					printf("gpio-chg: pin=%u bit=%u val=0x%08x\n", p, b, v);
+					printf("aop-gpio-chg: pin=%u bit=%u val=0x%08x\n", p, b, v);
 				}
 			}
 			gpio_snap_init = true;
-		}
-		if (aop_gpio_base != 0 && (loop_cnt % 1024u) == 0u) {
-			int32_t pins[3] = { btn_hold_pin, btn_volup_pin, btn_voldown_pin };
-			uint32_t bids[3] = { HAKIOS_BUTTON_LOCK, HAKIOS_BUTTON_VOLUME_UP, HAKIOS_BUTTON_VOLUME_DOWN };
-			for (int bi = 0; bi < 3; bi++) {
-				if (pins[bi] < 0 || pins[bi] >= 256) {
-					continue;
-				}
-				uint32_t v = *(volatile uint32_t *)(aop_gpio_base + (uint32_t)pins[bi] * 4u);
-				uint8_t b = (uint8_t)(v & 1u);
-				if (!btn_inited) {
-					btn_init_state[bi] = b;
-					btn_cur_state[bi] = b;
-				} else if (btn_cur_state[bi] != b) {
-					btn_cur_state[bi] = b;
-					boolean_t down = (b != btn_init_state[bi]);
-					printf("aop-btn: id=%u pin=%d %s (val=0x%08x)\n",
-					    bids[bi], pins[bi], down ? "DOWN" : "UP", v);
-					hakios_touch_post(down ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP, bids[bi], 0, 0);
-				}
-			}
-			btn_inited = true;
 		}
 
 		if (usb_configured && ublk_capacity == 0) {
@@ -807,9 +853,7 @@ ublk_thread(__unused void *arg, __unused wait_result_t wr_res)
 		lck_mtx_unlock(&ublk_lock);
 
 		if (sreq != NULL) {
-			sreq->error = usb_configured
-			    ? ublk_usb_read_range(sreq->offset, sreq->dst, sreq->len)
-			    : EIO;
+			sreq->error = ublk_usb_read_range(sreq->offset, sreq->dst, sreq->len);
 			lck_mtx_lock(&ublk_lock);
 			sreq->done = true;
 			wakeup(sreq);
@@ -1030,9 +1074,31 @@ hakios_ublk_init(void)
 				if (strcmp(dt_paths[i], "/arm-io/gpio") == 0 && psz >= 16) {
 					gpio_base = ml_io_map((vm_offset_t)(pe_arm_get_soc_base_phys() + r[0]),
 					    (vm_size_t)r[1]);
+					if (gpio_base != 0) {
+						pos += (uint32_t)snprintf(dt_probe_buf + pos, sizeof(dt_probe_buf) - pos,
+						    " gpio[33]=0x%x gpio[138]=0x%x",
+						    *(volatile uint32_t *)(gpio_base + 33u * 4u),
+						    *(volatile uint32_t *)(gpio_base + 138u * 4u));
+					}
 				} else if (strcmp(dt_paths[i], "/arm-io/aop-gpio") == 0 && psz >= 16) {
 					aop_gpio_base = ml_io_map((vm_offset_t)(pe_arm_get_soc_base_phys() + r[0]),
 					    (vm_size_t)r[1]);
+					if (aop_gpio_base != 0) {
+						pos += (uint32_t)snprintf(dt_probe_buf + pos, sizeof(dt_probe_buf) - pos,
+						    " aop[21]=0x%x",
+						    *(volatile uint32_t *)(aop_gpio_base + 21u * 4u));
+					}
+				} else if (strcmp(dt_paths[i], "/arm-io/spi1") == 0 && psz >= 16) {
+					vm_offset_t spi1 = ml_io_map((vm_offset_t)(pe_arm_get_soc_base_phys() + r[0]),
+					    (vm_size_t)r[1]);
+					if (spi1 != 0) {
+						pos += (uint32_t)snprintf(dt_probe_buf + pos, sizeof(dt_probe_buf) - pos,
+						    " spi1=[0x%x,0x%x,0x%x,0x%x]",
+						    *(volatile uint32_t *)(spi1 + 0x00u),
+						    *(volatile uint32_t *)(spi1 + 0x04u),
+						    *(volatile uint32_t *)(spi1 + 0x08u),
+						    *(volatile uint32_t *)(spi1 + 0x0cu));
+					}
 				}
 			}
 			if (SecureDTGetProperty(ent, "interrupts", &prop, &psz) == kSuccess && prop && psz >= 4) {
@@ -1055,7 +1121,8 @@ hakios_ublk_init(void)
 				    btn_hold_pin, btn_volup_pin, btn_voldown_pin);
 			}
 			if (strcmp(dt_paths[i], "/arm-io/spi1/multi-touch") == 0 ||
-			    strcmp(dt_paths[i], "/buttons") == 0) {
+			    strcmp(dt_paths[i], "/buttons") == 0 ||
+			    strcmp(dt_paths[i], "/arm-io/aop-gpio") == 0) {
 				OpaqueDTPropertyIterator piter;
 				char const *pname = NULL;
 				if (SecureDTInitPropertyIterator(ent, &piter) == kSuccess) {
@@ -1074,6 +1141,75 @@ hakios_ublk_init(void)
 			}
 		}
 		dt_probe_len = pos;
+	}
+	{
+		DTEntry root = NULL;
+		if (SecureDTLookupEntry(NULL, "/", &root) == kSuccess && root != NULL) {
+			/* Walk up to depth 4 using an explicit small stack (no recursion) */
+			struct { DTEntry ent; int depth; } stk[4];
+			OpaqueDTEntryIterator iters[4];
+			int sp = 0;
+			if (SecureDTInitEntryIterator(root, &iters[0]) == kSuccess) {
+				stk[0].ent = root;
+				stk[0].depth = 0;
+				while (sp >= 0 && dt_probe_len + 192 < sizeof(dt_probe_buf)) {
+					DTEntry child = NULL;
+					if (SecureDTIterateEntries(&iters[sp], &child) != kSuccess || child == NULL) {
+						sp--;
+						continue;
+					}
+					void const *p = NULL;
+					unsigned int ps = 0;
+					const char *nm = "?";
+					if (SecureDTGetProperty(child, "name", &p, &ps) == kSuccess && p && ps > 0) {
+						nm = (const char *)p;
+					}
+					uint32_t ph = 0;
+					if (SecureDTGetProperty(child, "AAPL,phandle", &p, &ps) == kSuccess && p && ps >= 4) {
+						ph = *(const uint32_t *)p;
+					}
+					boolean_t match = (ph == 0x20u || ph == 0x26u || ph == 0x50u || ph == 0x70u ||
+					    strncmp(nm, "cpu", 3) == 0 || strncmp(nm, "spmi", 4) == 0 ||
+					    strncmp(nm, "smc-", 4) == 0 || strcmp(nm, "pmu") == 0);
+					if (match) {
+						dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
+						    sizeof(dt_probe_buf) - dt_probe_len,
+						    "walk[d%d]: %s ph=0x%x", stk[sp].depth, nm, ph);
+						if (SecureDTGetProperty(child, "compatible", &p, &ps) == kSuccess && p && ps > 0) {
+							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
+							    sizeof(dt_probe_buf) - dt_probe_len,
+							    " compat=%.*s", (int)(ps > 40 ? 40 : ps), (const char *)p);
+						}
+						if (SecureDTGetProperty(child, "reg", &p, &ps) == kSuccess && p && ps >= 8) {
+							const uint64_t *r = (const uint64_t *)p;
+							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
+							    sizeof(dt_probe_buf) - dt_probe_len,
+							    " reg=[0x%llx,0x%llx]", (unsigned long long)r[0],
+							    ps >= 16 ? (unsigned long long)r[1] : 0ULL);
+						}
+						if (SecureDTGetProperty(child, "cpu-impl-reg", &p, &ps) == kSuccess && p && ps >= 8) {
+							const uint64_t *r = (const uint64_t *)p;
+							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
+							    sizeof(dt_probe_buf) - dt_probe_len,
+							    " impl=[0x%llx,0x%llx]", (unsigned long long)r[0],
+							    ps >= 16 ? (unsigned long long)r[1] : 0ULL);
+						}
+						if (SecureDTGetProperty(child, "cpu-id", &p, &ps) == kSuccess && p && ps >= 4) {
+							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
+							    sizeof(dt_probe_buf) - dt_probe_len,
+							    " cpuid=%u", *(const uint32_t *)p);
+						}
+						dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
+						    sizeof(dt_probe_buf) - dt_probe_len, "\n");
+					}
+					if (sp + 1 < 4 && SecureDTInitEntryIterator(child, &iters[sp + 1]) == kSuccess) {
+						sp++;
+						stk[sp].ent = child;
+						stk[sp].depth = stk[sp - 1].depth + 1;
+					}
+				}
+			}
+		}
 	}
 	if (kernel_thread_start(ublk_thread, NULL, &th) != KERN_SUCCESS) {
 		printf("ublk: kernel_thread_start failed\n");

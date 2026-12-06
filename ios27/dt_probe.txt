@@ -1,62 +1,100 @@
 /buttons compat=buttons
-  .button-priority_hold (4B): 0x1 0x0
-  .button-names (28B): 0x756c6f76 0x6f760070
-  .button-priority_voldown (4B): 0x2 0x0
-  .AAPL,phandle (4B): 0xd0 0x0
-  .function-button_volup (12B): 0x50 0x62746e52
-  .button-delay_voldown (4B): 0x124f8 0x0
-  .function-button_hold (12B): 0x50 0x62746e52
-  .button-priority_volup (4B): 0x2 0x0
-  .function-button_voldown (12B): 0x50 0x62746e52
-  .name (8B): 0x74747562 0x736e6f
-  .compatible (8B): 0x74747562 0x736e6f
-  .button-delay_hold (4B): 0x124f8 0x0
-  .opposed-power-vol-buttons (4B): 0x1 0x0
-  .button-delay_volup (4B): 0x124f8 0x0
-  .home-button-type (4B): 0x2 0x0
-  .function-button_ringerab (12B): 0x50 0x62746e52
-  .device_type (8B): 0x74747562 0x736e6f
-/arm-io/aop-gpio compat=gpio,t8015 reg=[0x340f0000,0x4000] irq=135
-/arm-io/spi1 compat=spi-1,samsung reg=[0x2e404000,0x4000] irq=292
+  buttons-pins: hold=68 volup=80 voldown=78
+  .button-priority_hold (4B): 0x1 0x0 0x0
+  .button-names (28B): 0x756c6f76 0x6f760070 0x776f646c
+  .button-priority_voldown (4B): 0x2 0x0 0x0
+  .AAPL,phandle (4B): 0xd0 0x0 0x0
+  .function-button_volup (12B): 0x50 0x62746e52 0x62565550
+  .button-delay_voldown (4B): 0x124f8 0x0 0x0
+  .function-button_hold (12B): 0x50 0x62746e52 0x62484c44
+  .button-priority_volup (4B): 0x2 0x0 0x0
+  .function-button_voldown (12B): 0x50 0x62746e52 0x6256444e
+  .name (8B): 0x74747562 0x736e6f 0x0
+  .compatible (8B): 0x74747562 0x736e6f 0x0
+  .button-delay_hold (4B): 0x124f8 0x0 0x0
+  .opposed-power-vol-buttons (4B): 0x1 0x0 0x0
+  .button-delay_volup (4B): 0x124f8 0x0 0x0
+  .home-button-type (4B): 0x2 0x0 0x0
+  .function-button_ringerab (12B): 0x50 0x62746e52 0x6252494e
+  .device_type (8B): 0x74747562 0x736e6f 0x0
+/arm-io/aop-gpio compat=gpio,t8015 reg=[0x340f0000,0x4000] aop[21]=0x74381 irq=135
+  .#interrupt-cells (4B): 0x2 0x0 0x0
+  .interrupt-controller (0B): 0x0 0x0 0x0
+  .compatible (25B): 0x6f697067 0x3038742c 0x67003531
+  .interrupt-parent (4B): 0x1e 0x0 0x0
+  .interrupts (28B): 0x87 0x88 0x89
+  .#gpio-int-groups (4B): 0x7 0x0 0x0
+  .no-resume-restore (4B): 0x1 0x0 0x0
+  .reg (16B): 0x340f0000 0x0 0x4000
+  .#gpio-pins (4B): 0x31 0x0 0x0
+  .device_type (21B): 0x65746e69 0x70757272 0x6f632d74
+  .supported-int-groups (12B): 0x4 0x5 0x6
+  .wake-events (8B): 0x1a061506 0x20062406 0x0
+  .wake-no-interrupt-group (4B): 0x4 0x0 0x0
+  .#address-cells (4B): 0x0 0x0 0x0
+  .AAPL,phandle (4B): 0x3f 0x0 0x0
+  .role (4B): 0x504f41 0x0 0x0
+  .name (9B): 0x2d706f61 0x6f697067 0x0
+/arm-io/spi1 compat=spi-1,samsung reg=[0x2e404000,0x4000] spi1=[0x0,0x8,0x0,0x3] irq=292
 /arm-io/spi2 compat=spi-1,samsung reg=[0x2e408000,0x4000] irq=293
 /arm-io/spi1/multi-touch compat=hid-transport,k1 reg=[0x7c00000000,0x138808010301] irq=21
-  .luna-shape-pmic-calibration (420B): 0x4c53504d 0x1
-  .function-power_ana (12B): 0x70 0x64704c45
-  .poweroff-at-shutdown (0B): 0x0 0x0
-  .interrupt-parent (4B): 0x3f 0x0
-  .interrupts (8B): 0x15 0x6000001
-  .luna-pixel-map (492B): 0x4c504d70 0x1
-  .function-set_int_config (20B): 0x3f 0x47504963
-  .hbpp-version (4B): 0x105 0x0
-  .luna-racer-tmon-comp (796B): 0x4c525443 0x1
-  .luna-shape-speaker-calibration (420B): 0x4c535370 0x1
-  .luna-shape-receiver-calibration (420B): 0x4c535278 0x1
-  .power-sequence (77B): 0x636e7566 0x6e6f6974
-  .otp-address (4B): 0xffffffff 0x0
-  .multi-touch-calibration (2156B): 0x5474d 0x6f6032a
-  .AAPL,phandle (4B): 0x62 0x0
-  .function-power_pulldown (12B): 0x70 0x64704c45
-  .name (12B): 0x746c756d 0x6f742d69
-  .sleep-sequence (49B): 0x636e7566 0x6e6f6974
-  .image-tag (4B): 0x6d746677 0x0
-  .reset-delays (4B): 0x64320000 0x0
-  .luna-force-calibration (36520B): 0x4c46434c 0x1
-  .function-reset (16B): 0x26 0x4750494f
-  .force-supported (0B): 0x0 0x0
-  .hid-merge-personality (10B): 0x31523143 0x2c304346
-  .compatible (17B): 0x2d646968 0x6e617274
-  .luna-shape-soc-calibration (420B): 0x4c535343 0x1
-  .device_type (12B): 0x746c756d 0x6f742d69
-  .ttw-supported (0B): 0x0 0x0
-  .function-clock_enable (20B): 0x20 0x54434c4b
-  .luna-afe-calibration (100B): 0x4c414645 0x1
-  .function-enable_cs (16B): 0x26 0x4750494f
-  .luna-shape-flex-noise (420B): 0x4c53464e 0x1
-  .reg (32B): 0x0 0x7c
+  .luna-shape-pmic-calibration (420B): 0x4c53504d 0x1 0x18
+  .function-power_ana (12B): 0x70 0x64704c45 0x6
+  .poweroff-at-shutdown (0B): 0x0 0x0 0x0
+  .interrupt-parent (4B): 0x3f 0x0 0x0
+  .interrupts (8B): 0x15 0x6000001 0x0
+  .luna-pixel-map (492B): 0x4c504d70 0x1 0x18
+  .function-set_int_config (20B): 0x3f 0x47504963 0x15
+  .hbpp-version (4B): 0x105 0x0 0x0
+  .luna-racer-tmon-comp (796B): 0x4c525443 0x1 0x18
+  .luna-shape-speaker-calibration (420B): 0x4c535370 0x1 0x18
+  .luna-shape-receiver-calibration (420B): 0x4c535278 0x1 0x18
+  .power-sequence (77B): 0x636e7566 0x6e6f6974 0x776f702d
+  .otp-address (4B): 0xffffffff 0x0 0x0
+  .multi-touch-calibration (2156B): 0x5474d 0x6f6032a 0x5b30a7a
+  .AAPL,phandle (4B): 0x62 0x0 0x0
+  .function-power_pulldown (12B): 0x70 0x64704c45 0x40
+  .name (12B): 0x746c756d 0x6f742d69 0x686375
+  .sleep-sequence (49B): 0x636e7566 0x6e6f6974 0x776f702d
+  .image-tag (4B): 0x6d746677 0x0 0x0
+  .reset-delays (4B): 0x64320000 0x0 0x0
+  .luna-force-calibration (36520B): 0x4c46434c 0x1 0x18
+  .function-reset (16B): 0x26 0x4750494f 0x21
+  .force-supported (0B): 0x0 0x0 0x0
+  .hid-merge-personality (10B): 0x31523143 0x2c304346 0x0
+  .compatible (17B): 0x2d646968 0x6e617274 0x726f7073
+  .luna-shape-soc-calibration (420B): 0x4c535343 0x1 0x18
+  .device_type (12B): 0x746c756d 0x6f742d69 0x686375
+  .ttw-supported (0B): 0x0 0x0 0x0
+  .function-clock_enable (20B): 0x20 0x54434c4b 0x8
+  .luna-afe-calibration (100B): 0x4c414645 0x1 0x18
+  .function-enable_cs (16B): 0x26 0x4750494f 0x8a
+  .luna-shape-flex-noise (420B): 0x4c53464e 0x1 0x18
+  .reg (32B): 0x0 0x7c 0x8010301
 /arm-io/i2c0 compat=i2c,t8015 reg=[0x2e200000,0x1000] irq=304
 /arm-io/i2c1 compat=i2c,t8015 reg=[0x2e204000,0x1000] irq=305
 /arm-io/i2c2 compat=i2c,t8015 reg=[0x2e208000,0x1000] irq=306
 /arm-io/i2c3 compat=i2c,t8015 reg=[0x2e20c000,0x1000] irq=307
-/arm-io/gpio compat=gpio,t8015 reg=[0x33100000,0x1000] irq=50
+/arm-io/gpio compat=gpio,t8015 reg=[0x33100000,0x1000] gpio[33]=0x72a02 gpio[138]=0x72e03 irq=50
 /arm-io/aop compat=iop,t8015 reg=[0x34800000,0x20000] irq=151
 /arm-io/pmgr compat=pmgr1,t8015 reg=[0x32000000,0x100000]
+walk[d0]: cpus ph=0x10
+walk[d1]: cpu0 ph=0x11 compat=apple,mistral impl=[0x208050000,0x10000] cpuid=0
+walk[d1]: cpu1 ph=0x12 compat=apple,mistral impl=[0x208150000,0x10000] cpuid=1
+walk[d1]: cpu2 ph=0x13 compat=apple,mistral impl=[0x208250000,0x10000] cpuid=2
+walk[d1]: cpu3 ph=0x14 compat=apple,mistral impl=[0x208350000,0x10000] cpuid=3
+walk[d1]: cpu4 ph=0x15 compat=apple,monsoon impl=[0x208450000,0x10000] cpuid=4
+walk[d1]: cpu5 ph=0x16 compat=apple,monsoon impl=[0x208550000,0x10000] cpuid=5
+walk[d1]: pmgr ph=0x20 compat=pmgr1,t8015 reg=[0x32000000,0x100000]
+walk[d1]: gpio ph=0x26 compat=gpio,t8015 reg=[0x33100000,0x1000]
+walk[d3]: smc-control ph=0x3e
+walk[d1]: smc-gpio ph=0x41 compat=gpio,t8015 reg=[0x36024000,0x4000]
+walk[d3]: smc-pmu ph=0x50 compat=smc-pmu
+walk[d3]: smc-charger ph=0x51
+walk[d3]: smc-ext-charger ph=0x52
+walk[d3]: smc-aop ph=0x54
+walk[d2]: display-pmu ph=0x70 compat=display-pmu,acorn reg=[0x9c40000002a,0x0]
+walk[d1]: smc-i2c1 ph=0x74 compat=i2c,t8015 reg=[0x36d08000,0x1000]
+walk[d1]: spmi ph=0x76 compat=spmi,gen0 reg=[0x35180700,0x100]
+walk[d2]: spmi-pmu ph=0x77 compat=pmu,d2422 reg=[0x30000000f,0x400000000]
+walk[d1]: cpu-debug-interface ph=0xcb
