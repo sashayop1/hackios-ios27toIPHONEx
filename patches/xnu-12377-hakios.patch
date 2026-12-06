@@ -32,10 +32,10 @@ index 742dbe4..4f13023 100644
  		hakios_apfs_check_init();  /* mounts and walks /dev/rvblk0 once userland has /private/var up */
 diff --git a/bsd/dev/board/ublk.c b/bsd/dev/board/ublk.c
 new file mode 100644
-index 0000000..ce4ea3b
+index 0000000..f6edb05
 --- /dev/null
 +++ b/bsd/dev/board/ublk.c
-@@ -0,0 +1,1249 @@
+@@ -0,0 +1,1263 @@
 +/*
 + * Read-only USB Bulk Block Device (/dev/ublk0, /dev/rublk0) over Synopsys DWC2 OTG
 + * (/arm-io/usb-complex/usb-device on Apple T8015 / iPhone X).
@@ -1224,6 +1224,10 @@ index 0000000..ce4ea3b
 +							    sizeof(dt_probe_buf) - dt_probe_len,
 +							    " reg=[0x%llx,0x%llx]", (unsigned long long)r[0],
 +							    ps >= 16 ? (unsigned long long)r[1] : 0ULL);
++						} else if (SecureDTGetProperty(child, "reg", &p, &ps) == kSuccess && p && ps >= 4) {
++							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
++							    sizeof(dt_probe_buf) - dt_probe_len,
++							    " reg=0x%x", *(const uint32_t *)p);
 +						}
 +						if (SecureDTGetProperty(child, "cpu-impl-reg", &p, &ps) == kSuccess && p && ps >= 8) {
 +							const uint64_t *r = (const uint64_t *)p;
@@ -1236,6 +1240,16 @@ index 0000000..ce4ea3b
 +							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
 +							    sizeof(dt_probe_buf) - dt_probe_len,
 +							    " cpuid=%u", *(const uint32_t *)p);
++						}
++						if (SecureDTGetProperty(child, "cluster-type", &p, &ps) == kSuccess && p && ps >= 1) {
++							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
++							    sizeof(dt_probe_buf) - dt_probe_len,
++							    " ctype=%.*s", (int)(ps > 8 ? 8 : ps), (const char *)p);
++						}
++						if (SecureDTGetProperty(child, "state", &p, &ps) == kSuccess && p && ps >= 1) {
++							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
++							    sizeof(dt_probe_buf) - dt_probe_len,
++							    " st=%.*s", (int)(ps > 16 ? 16 : ps), (const char *)p);
 +						}
 +						dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
 +						    sizeof(dt_probe_buf) - dt_probe_len, "\n");
@@ -1521,23 +1535,56 @@ index 419f656..8a6aa7e 100644
  #include <dev/random/randomdev.h>
  #include <tests/xnupost.h>
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 0660ece..7210a7b 100644
+index 0660ece..56e69c0 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
-@@ -587,6 +587,13 @@ arm_init(
+@@ -342,6 +342,16 @@ arm_auxkc_init(void *mh, void *base)
+ #endif /* defined(HAS_APPLE_PAC) */
+ }
+ 
++#if __arm64__ && !__ARM_KERNEL_PROTECT__
++static inline void
++arm64_install_exception_vectors(void)
++{
++	extern void ExceptionVectorsBase;
++	__builtin_arm_wsr64("VBAR_EL1", (uint64_t)&ExceptionVectorsBase);
++	__builtin_arm_isb(ISB_SY);
++}
++#endif
++
+ /*
+  *		Routine:		arm_init
+  *		Function:		Runs on the boot CPU, once, on entry from iBoot.
+@@ -587,6 +597,9 @@ arm_init(
  	gDramSize = *dram_size;
  	pmap_first_pnum = (ppnum_t)atop(gDramBase);
  
 +#if __arm64__ && !__ARM_KERNEL_PROTECT__
-+	{
-+		extern void ExceptionVectorsBase;
-+		__builtin_arm_wsr64("VBAR_EL1", (uint64_t)&ExceptionVectorsBase);
-+		__builtin_arm_isb(ISB_SY);
-+	}
++	arm64_install_exception_vectors();
 +#endif
  	arm_vm_init(xmaxmem, args);
  
  	if (debug_boot_arg) {
+@@ -795,6 +808,9 @@ arm_init_cpu(
+ 	cpu_data_t      *cpu_data_ptr,
+ 	uint64_t __unused hib_header_phys)
+ {
++#if __arm64__ && !__ARM_KERNEL_PROTECT__
++	arm64_install_exception_vectors();
++#endif
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
+ #endif
+@@ -944,6 +960,9 @@ void __attribute__((noreturn))
+ arm_init_idle_cpu(
+ 	cpu_data_t      *cpu_data_ptr)
+ {
++#if __arm64__ && !__ARM_KERNEL_PROTECT__
++	arm64_install_exception_vectors();
++#endif
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
+ #endif
 diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
 index 12e551a..eb79650 100644
 --- a/osfmk/arm/commpage/commpage.c
@@ -1564,6 +1611,73 @@ index eadffaf..ee9479c 100644
  #endif /* DEVELOPMENT || DEBUG */
  
  cpu_data_t *
+diff --git a/osfmk/arm/machine_routines_apple.c b/osfmk/arm/machine_routines_apple.c
+index 144dab5..92f501e 100644
+--- a/osfmk/arm/machine_routines_apple.c
++++ b/osfmk/arm/machine_routines_apple.c
+@@ -73,9 +73,59 @@ configure_misc_apple_boot_args(void)
+ void
+ configure_misc_apple_regs(bool is_boot_cpu)
+ {
+-#pragma unused(is_boot_cpu)
+-
+-
++	(void)is_boot_cpu;
++#if defined(__arm64__)
++	uint64_t midr = __builtin_arm_rsr64("MIDR_EL1");
++	uint32_t impl = (uint32_t)((midr >> 24) & 0xffu);
++	uint32_t part = (uint32_t)((midr >> 4) & 0xfffu);
++
++	/* Apple A11 (T8015: Monsoon=0x8, Mistral=0x9): CYC_OVRD + m1n1 chickens */
++	if (impl == 0x61u && (part == 0x8u || part == 0x9u)) {
++		uint64_t v = 0;
++
++		/* CYC_OVRD: unmask IRQ/FIQ, WFI_MODE(2), DSBL_SNOOP_TIME(2), clear DISABLE_WFI_RET */
++		__asm__ volatile ("mrs %0, S3_5_C15_C5_0" : "=r" (v));
++		v &= ~((3ULL << 20) | (3ULL << 22) | (3ULL << 24) | 1ULL | (3ULL << 30));
++		v |= (2ULL << 24) | (2ULL << 30);
++		__asm__ volatile ("msr S3_5_C15_C5_0, %0\nisb" :: "r" (v));
++
++		/* ACC_CFG: disable deep sleep, enable BP retention across ACC sleep */
++		__asm__ volatile ("mrs %0, S3_5_C15_C4_0" : "=r" (v));
++		v &= ~((1ULL << 24) | (3ULL << 2));
++		v |= (3ULL << 2);
++		__asm__ volatile ("msr S3_5_C15_C4_0, %0\nisb" :: "r" (v));
++
++		/* HID8: WKE_FORCE_STRICT_ORDER */
++		__asm__ volatile ("mrs %0, S3_0_C15_C8_0" : "=r" (v));
++		v |= (1ULL << 35);
++		__asm__ volatile ("msr S3_0_C15_C8_0, %0\nisb" :: "r" (v));
++
++		if (part == 0x9u) {
++			/* Mistral E-core: EHID4 DISABLE_DC_MVA | DISABLE_DC_SW_L2_OPS, EHID11 SMB_DRAIN */
++			__asm__ volatile ("mrs %0, S3_0_C15_C4_1" : "=r" (v));
++			v |= (1ULL << 11) | (1ULL << 44);
++			__asm__ volatile ("msr S3_0_C15_C4_1, %0\nisb" :: "r" (v));
++
++			__asm__ volatile ("mrs %0, S3_0_C15_C11_1" : "=r" (v));
++			v &= ~(3ULL << 40);
++			__asm__ volatile ("msr S3_0_C15_C11_1, %0\nisb" :: "r" (v));
++		} else {
++			/* Monsoon P-core: HID4 DISABLE_DC_MVA | DISABLE_DC_SW_L2_OPS */
++			__asm__ volatile ("mrs %0, S3_0_C15_C4_0" : "=r" (v));
++			v |= (1ULL << 11) | (1ULL << 44);
++			__asm__ volatile ("msr S3_0_C15_C4_0, %0\nisb" :: "r" (v));
++
++			/* HID13 reset cycles = 12, HID14 enable NEX powergating */
++			__asm__ volatile ("mrs %0, S3_0_C15_C14_0" : "=r" (v));
++			v = (v & ~(0xfULL << 60)) | (12ULL << 60);
++			__asm__ volatile ("msr S3_0_C15_C14_0, %0\nisb" :: "r" (v));
++
++			__asm__ volatile ("mrs %0, S3_0_C15_C15_0" : "=r" (v));
++			v |= (1ULL << 32);
++			__asm__ volatile ("msr S3_0_C15_C15_0, %0\nisb" :: "r" (v));
++		}
++	}
++#endif
+ }
+ 
+ // machine_routines_apple.c gets built on non-Apple platforms but it won't
 diff --git a/osfmk/arm64/a64emu.c b/osfmk/arm64/a64emu.c
 index f712213..d64e9df 100644
 --- a/osfmk/arm64/a64emu.c
@@ -1609,10 +1723,10 @@ index f712213..d64e9df 100644
  	}
  	if (kind < EMU_KINDS) {
 diff --git a/osfmk/arm64/gic_v3_irq.c b/osfmk/arm64/gic_v3_irq.c
-index dc28d9b..fd7fe4a 100644
+index dc28d9b..17b9131 100644
 --- a/osfmk/arm64/gic_v3_irq.c
 +++ b/osfmk/arm64/gic_v3_irq.c
-@@ -83,6 +83,32 @@
+@@ -83,6 +83,43 @@
  #define GIC_SPI_MOST            48          /* attached at a time */
  #define GIC_PRIORITY_DEFAULT    0xa0
  
@@ -1641,11 +1755,22 @@ index dc28d9b..fd7fe4a 100644
 +static bool        aic_mode;
 +static vm_offset_t aic_base;
 +static uint32_t    aic_nr_irq;
++static uint32_t    aic_whoami_by_cpu[MAX_CPUS];
++static bool        aic_whoami_valid[MAX_CPUS];
++static uint32_t    aic_cpu_irqs[MAX_CPUS];
++static uint32_t    aic_cpu_ipis[MAX_CPUS];
++static uint32_t    aic_cpu_spis[MAX_CPUS];
++static uint32_t    aic_cpu_last_ev[MAX_CPUS];
++
++extern uint32_t    hakios_cpu_reinit_stage[64];
++extern uint32_t    hakios_fiq_count[64];
++
++void hakios_format_cpu_boot_diag(int cpu_id, char *buf, size_t len);
 +
  static vm_offset_t gicd_base, gicr_base;
  #define GICD_TYPER              0x0004  /* [4:0] ITLinesNumber: SPIs up to 32 * (N + 1) - 1 */
  #define GICD_TYPER_ESPI         (1u << 8)   /* extended SPIs, up to 32 * (ESPI_range [31:27] + 1) + 4095 */
-@@ -149,6 +175,54 @@ gic_write32(vm_offset_t addr, uint32_t value)
+@@ -149,6 +186,54 @@ gic_write32(vm_offset_t addr, uint32_t value)
  	*(volatile uint32_t *)addr = value;
  }
  
@@ -1700,13 +1825,34 @@ index dc28d9b..fd7fe4a 100644
  static void
  gic_mask(uint32_t intid)
  {
-@@ -187,12 +261,24 @@ gic_send_sgi(uint32_t phys_id, uint32_t sgi)
+@@ -183,16 +268,48 @@ gic_send_sgi(uint32_t phys_id, uint32_t sgi)
+ 	__builtin_arm_isb(ISB_SY);
+ }
+ 
++static inline uint32_t
++aic_target_bit_for_phys(uint32_t phys_id)
++{
++	int cpu = ml_get_cpu_number(phys_id);
++
++	if (cpu >= 0 && cpu < MAX_CPUS && os_atomic_load(&aic_whoami_valid[cpu], acquire)) {
++		uint32_t w = aic_whoami_by_cpu[cpu];
++		if (w < 32u) {
++			return w;
++		}
++	}
++	return phys_id & 0x1fu;
++}
++
+ /* The platform's half of cpu_signal(): interrupt that processor (GenericARMCPU::signalCPU()). */
  void
  gic_v3_irq_signal(uint32_t phys_id)
  {
 +	if (aic_mode) {
-+		if (aic_base != 0 && ml_get_cpu_count() > 1 && phys_id < 32u) {
-+			gic_write32(aic_base + AIC_IPI_SET, 1u << phys_id);
++		if (aic_base != 0 && ml_get_cpu_count() > 1) {
++			uint32_t bit = aic_target_bit_for_phys(phys_id);
++			if (bit < 32u) {
++				gic_write32(aic_base + AIC_IPI_SET, 1u << bit);
++			}
 +		}
 +		return;
 +	}
@@ -1717,15 +1863,18 @@ index dc28d9b..fd7fe4a 100644
  gic_v3_irq_signal_stop(uint32_t phys_id)
  {
 +	if (aic_mode) {
-+		if (aic_base != 0 && ml_get_cpu_count() > 1 && phys_id < 32u) {
-+			gic_write32(aic_base + AIC_IPI_SET, 1u << phys_id);
++		if (aic_base != 0 && ml_get_cpu_count() > 1) {
++			uint32_t bit = aic_target_bit_for_phys(phys_id);
++			if (bit < 32u) {
++				gic_write32(aic_base + AIC_IPI_SET, 1u << bit);
++			}
 +		}
 +		return;
 +	}
  	gic_send_sgi(phys_id, GIC_SGI_STOP);
  }
  
-@@ -232,6 +318,10 @@ gic_distributor_settle(void)
+@@ -232,6 +349,10 @@ gic_distributor_settle(void)
  void
  gic_v3_spi_mask(uint32_t intid)
  {
@@ -1736,7 +1885,7 @@ index dc28d9b..fd7fe4a 100644
  	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
  		gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
  		gic_distributor_settle();
-@@ -241,6 +331,10 @@ gic_v3_spi_mask(uint32_t intid)
+@@ -241,6 +362,10 @@ gic_v3_spi_mask(uint32_t intid)
  void
  gic_v3_spi_unmask(uint32_t intid)
  {
@@ -1747,7 +1896,7 @@ index dc28d9b..fd7fe4a 100644
  	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
  		gic_write32(gicd_base + GICD_ISENABLER(intid / 32), 1u << (intid % 32));
  	}
-@@ -259,7 +353,12 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
+@@ -259,7 +384,12 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
  	struct gic_spi *slot = NULL;
  	uint32_t config;
  
@@ -1761,7 +1910,7 @@ index dc28d9b..fd7fe4a 100644
  	    handler == NULL) {
  		return KERN_INVALID_ARGUMENT;   /* (past the distributor's lines: never raised, and its registers ignore writes) */
  	}
-@@ -282,6 +381,16 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
+@@ -282,6 +412,16 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
  	slot->count = 0;
  	os_atomic_store(&slot->intid, intid, release);
  
@@ -1778,13 +1927,18 @@ index dc28d9b..fd7fe4a 100644
  	/*
  	 * (the group, its mode and the trigger are bits in words that 32, or 16, interrupts share: read, changed and written
  	 * back under the lock, so that two drivers attaching at once on two processors do not undo each other's)
-@@ -332,6 +441,36 @@ gic_v3_spi_count(uint32_t intid)
+@@ -332,6 +472,55 @@ gic_v3_spi_count(uint32_t intid)
  	return 0;
  }
  
 +static void
 +aic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub, __unused int source)
 +{
++	int cpu = cpu_number();
++
++	if (cpu >= 0 && cpu < MAX_CPUS) {
++		aic_cpu_irqs[cpu]++;
++	}
 +	for (;;) {
 +		uint32_t ev = gic_read32(aic_base + AIC_EVENT);
 +		uint32_t type = (ev >> 16) & 0xffffu;
@@ -1793,7 +1947,13 @@ index dc28d9b..fd7fe4a 100644
 +		if (type == AIC_EVENT_TYPE_NONE) {
 +			break;
 +		}
++		if (cpu >= 0 && cpu < MAX_CPUS) {
++			aic_cpu_last_ev[cpu] = ev;
++		}
 +		if (type == AIC_EVENT_TYPE_IRQ) {
++			if (cpu >= 0 && cpu < MAX_CPUS) {
++				aic_cpu_spis[cpu]++;
++			}
 +			/* Reading AIC_EVENT auto-masks the line; unmasking on EOI is left to attached drivers. */
 +			if (!gic_spi_handle(num)) {
 +				aic_mask(num);
@@ -1801,10 +1961,18 @@ index dc28d9b..fd7fe4a 100644
 +				gic_last_unhandled = num;
 +			}
 +		} else if (type == AIC_EVENT_TYPE_IPI) {
-+			gic_write32(aic_base + AIC_IPI_CLR, AIC_IPI_SELF | AIC_IPI_OTHER);
++			if (cpu >= 0 && cpu < MAX_CPUS) {
++				aic_cpu_ipis[cpu]++;
++			}
++			uint32_t ipi_bits = (num == 1u) ? AIC_IPI_OTHER :
++			    (num == 2u) ? AIC_IPI_SELF : (AIC_IPI_SELF | AIC_IPI_OTHER);
++			gic_write32(aic_base + AIC_IPI_CLR, ipi_bits);
++			__builtin_arm_dsb(DSB_SY);
 +			if (ml_get_cpu_count() > 1) {
 +				cpu_signal_handler();
-+				gic_write32(aic_base + AIC_IPI_MASK_CLR, AIC_IPI_OTHER);
++				psci_smp_stop_here();
++				gic_write32(aic_base + AIC_IPI_MASK_CLR, ipi_bits & AIC_IPI_OTHER);
++				__builtin_arm_dsb(DSB_SY);
 +			} else {
 +				gic_write32(aic_base + AIC_IPI_MASK_SET, AIC_IPI_SELF | AIC_IPI_OTHER);
 +			}
@@ -1815,7 +1983,7 @@ index dc28d9b..fd7fe4a 100644
  static void
  gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub, __unused int source)
  {
-@@ -386,6 +525,15 @@ gic_v3_irq_quiesce(void)
+@@ -386,6 +575,15 @@ gic_v3_irq_quiesce(void)
  {
  	int cpu;
  
@@ -1831,7 +1999,7 @@ index dc28d9b..fd7fe4a 100644
  	if (gicd_base == 0) {
  		return;         /* as early as this there is no interrupt, nor a cpu number to ask for */
  	}
-@@ -423,6 +571,10 @@ gic_v3_irq_cpu_shutdown(void)
+@@ -423,6 +621,10 @@ gic_v3_irq_cpu_shutdown(void)
  	vm_offset_t gicr;
  	int cpu;
  
@@ -1842,7 +2010,7 @@ index dc28d9b..fd7fe4a 100644
  	if (gicd_base == 0) {
  		return;
  	}
-@@ -509,6 +661,63 @@ gic_find_redistributor(void)
+@@ -509,6 +711,91 @@ gic_find_redistributor(void)
  	panic("gic: no redistributor for MPIDR 0x%llx", mpidr);
  }
  
@@ -1889,10 +2057,20 @@ index dc28d9b..fd7fe4a 100644
 +	int cpu = cpu_number();
 +	uint32_t whoami = gic_read32(aic_base + AIC_WHOAMI);
 +
-+	/* Mask and clear pending IPIs, then drain stale AIC events from earlier boot stages. */
++	if (cpu >= 0 && cpu < MAX_CPUS && whoami < 32u) {
++		aic_whoami_by_cpu[cpu] = whoami;
++		os_atomic_store(&aic_whoami_valid[cpu], true, release);
++	}
++
++	/* Clear stale IPIs and drain pending AIC events from earlier boot stages. */
 +	gic_write32(aic_base + AIC_IPI_MASK_SET, AIC_IPI_SELF | AIC_IPI_OTHER);
 +	gic_write32(aic_base + AIC_IPI_CLR, AIC_IPI_SELF | AIC_IPI_OTHER);
++	__builtin_arm_dsb(DSB_SY);
 +	aic_drain_events();
++	if (ml_get_cpu_count() > 1) {
++		gic_write32(aic_base + AIC_IPI_MASK_CLR, AIC_IPI_OTHER);
++		__builtin_arm_dsb(DSB_SY);
++	}
 +
 +	/* Mask the EL1 physical timer so only XNU's CNTV virtual timer raises FIQ into sleh_fiq(). */
 +	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
@@ -1903,10 +2081,28 @@ index dc28d9b..fd7fe4a 100644
 +	    (void *)aic_base, aic_nr_irq, cpu, whoami);
 +}
 +
++void
++hakios_format_cpu_boot_diag(int cpu_id, char *buf, size_t len)
++{
++	uint32_t st = (cpu_id >= 0 && cpu_id < 64) ? hakios_cpu_reinit_stage[cpu_id] : 0;
++	uint32_t fiq = (cpu_id >= 0 && cpu_id < 64) ? hakios_fiq_count[cpu_id] : 0;
++	uint32_t who = (cpu_id >= 0 && cpu_id < MAX_CPUS && aic_whoami_valid[cpu_id]) ?
++	    aic_whoami_by_cpu[cpu_id] : 0xffu;
++	uint32_t ev = (cpu_id >= 0 && cpu_id < MAX_CPUS) ? aic_cpu_last_ev[cpu_id] : 0;
++	uint32_t irqs = (cpu_id >= 0 && cpu_id < MAX_CPUS) ? aic_cpu_irqs[cpu_id] : 0;
++	uint32_t ipis = (cpu_id >= 0 && cpu_id < MAX_CPUS) ? aic_cpu_ipis[cpu_id] : 0;
++	cpu_data_t *cdp = (cpu_id >= 0 && cpu_id <= ml_get_max_cpu_number()) ? cpu_datap(cpu_id) : NULL;
++	uint32_t sig = cdp ? (uint32_t)cdp->cpu_signal : 0;
++	uint32_t flg = cdp ? (uint32_t)cdp->cpu_flags : 0;
++
++	snprintf(buf, len, "st=%u who=%u ev=0x%x irq=%u ipi=%u fiq=%u sig=0x%x flg=0x%x",
++	    st, who, ev, irqs, ipis, fiq, sig, flg);
++}
++
  /* Per-CPU bring-up: every processor calls this for itself, the boot processor first. */
  void
  gic_v3_irq_cpu_init(void)
-@@ -517,6 +726,11 @@ gic_v3_irq_cpu_init(void)
+@@ -517,6 +804,11 @@ gic_v3_irq_cpu_init(void)
  	vm_offset_t gicr;
  	uint32_t mine = 1u << GIC_INTID_VTIMER;
  
@@ -1918,7 +2114,7 @@ index dc28d9b..fd7fe4a 100644
  	/*
  	 * (the device tree's node is read once, by the boot processor; the rest is done every time a
  	 * processor comes up, also one that the firmware switched off (gic_v3_irq_cpu_shutdown()) and
-@@ -530,6 +744,13 @@ gic_v3_irq_cpu_init(void)
+@@ -530,6 +822,13 @@ gic_v3_irq_cpu_init(void)
  		if (SecureDTLookupEntry(NULL, "/arm-io/gic", &entry) != kSuccess ||
  		    SecureDTGetProperty(entry, "reg", &prop, &prop_size) != kSuccess ||
  		    prop_size < 4 * sizeof(uint64_t)) {
@@ -2143,29 +2339,1062 @@ index 3e45a22..40025f9 100644
  	loader_jump(0, 0);
  }
  
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 2616bbc..bf14e60 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1482,13 +1482,21 @@ ml_get_boot_cluster_type(void)
+ int
+ ml_get_cpu_number(uint32_t phys_id)
+ {
+-	phys_id &= MPIDR_AFF2_MASK | MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;   /* (support Aff0, Aff1, and Aff2) */
++	uint32_t full_id = phys_id & (MPIDR_AFF2_MASK | MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
++	uint32_t low_id = phys_id & (MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
+ 
+ 	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
+-		if (topology_info.cpus[i].phys_id == phys_id) {
++		if (topology_info.cpus[i].phys_id == full_id) {
+ 			return i;
+ 		}
+ 	}
++	if (low_id != full_id) {
++		for (unsigned i = 0; i < topology_info.num_cpus; i++) {
++			if (topology_info.cpus[i].phys_id == low_id) {
++				return i;
++			}
++		}
++	}
+ 
+ 	return -1;
+ }
+@@ -2813,6 +2821,10 @@ _enable_virtual_timer(void)
+ {
+ 	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+ 
++	if ((__builtin_arm_rsr64(KERNEL_CNTV_CTL_EL0) & CNTV_CTL_EL0_ENABLE) == 0) {
++		__builtin_arm_wsr64(KERNEL_CNTV_TVAL_EL0, 0x7fffffffULL);
++		__builtin_arm_isb(ISB_SY);
++	}
+ 	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
+ #if defined(APPLE_ARM64_ARCH_FAMILY)
+ 	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
+diff --git a/osfmk/arm64/psci_smp.c b/osfmk/arm64/psci_smp.c
+index f1eae0f..82625a5 100644
+--- a/osfmk/arm64/psci_smp.c
++++ b/osfmk/arm64/psci_smp.c
+@@ -87,6 +87,78 @@ uint32_t psci_smp_hvc;
+  * address given as the CPU_ON context, the kernel's reset vector.
+  */
+ static uint64_t psci_smp_loader_entry;
++static bool psci_smp_apple_a11;
++static vm_offset_t apple_pmgr_base;
++static vm_size_t apple_pmgr_base_len;
++static vm_offset_t apple_cpu_impl_va[MAX_CPUS];
++
++#define APPLE_PMGR_RESET        (1u << 31)
++#define APPLE_PMGR_AUTO_ENABLE  (1u << 28)
++#define APPLE_PMGR_WAS_CLKGATED (1u << 9)
++#define APPLE_PMGR_WAS_PWRGATED (1u << 8)
++#define APPLE_PMGR_PS_ACTUAL(v) (((v) >> 4) & 0xfu)
++#define APPLE_PMGR_PS_TARGET(v) ((v) & 0xfu)
++#define APPLE_PMGR_PS_ACTIVE    0xfu
++#define APPLE_PMGR_FLAG_VIRTUAL 0x10u
++
++struct apple_pmgr_device {
++	uint8_t  flags;
++	uint16_t unk1;
++	uint8_t  id1;
++	union {
++		struct {
++			uint8_t parent[2];
++			uint8_t unk2[2];
++		} u8id;
++		struct {
++			uint16_t parent[2];
++		} u16id;
++	};
++	uint8_t  unk3[2];
++	uint8_t  addr_offset;
++	uint8_t  psreg_idx;
++	uint8_t  unk4[4];
++	struct {
++		uint32_t offset : 24;
++		uint32_t group : 8;
++	} group_and_offset;
++	uint8_t  unk5[6];
++	uint16_t id2;
++	uint8_t  unk6[4];
++	char     name[0x10];
++} __attribute__((packed));
++_Static_assert(sizeof(struct apple_pmgr_device) == 48, "pmgr_device size");
++
++#define APPLE_PMGR_MAX_REGS    32
++#define APPLE_PMGR_MAX_PS_REGS 32
++#define APPLE_PMGR_MAX_DEVS    256
++#define APPLE_PMGR_MAX_PAGES   32
++
++struct apple_pmgr_reg {
++	uint64_t off;
++	uint64_t len;
++};
++
++struct apple_pmgr_ps_reg {
++	uint32_t reg_idx;
++	uint32_t off;
++	uint32_t sz;
++};
++
++static struct apple_pmgr_reg apple_pmgr_regs[APPLE_PMGR_MAX_REGS];
++static uint32_t apple_pmgr_reg_count;
++static struct apple_pmgr_ps_reg apple_pmgr_ps_regs[APPLE_PMGR_MAX_PS_REGS];
++static uint32_t apple_pmgr_ps_reg_count;
++static struct apple_pmgr_device apple_pmgr_devs[APPLE_PMGR_MAX_DEVS];
++static uint32_t apple_pmgr_dev_count;
++static bool apple_pmgr_u8id;
++static bool apple_pmgr_use_group;
++
++static struct {
++	uint64_t pa_page;
++	vm_offset_t va_page;
++} apple_pmgr_pages[APPLE_PMGR_MAX_PAGES];
++static uint32_t apple_pmgr_page_count;
+ 
+ /*
+  * Left by a core that took an exception between its first instruction and the kernel's vectors
+@@ -98,6 +170,11 @@ struct psci_smp_start_fault {
+ } psci_smp_start_fault __attribute__((aligned(64)));
+ _Static_assert(sizeof(struct psci_smp_start_fault) == 64, "one cache line");
+ 
++struct a11_reset_trace {
++	uint64_t count, last_mpidr, skip_count, skip_mpidr, start_cpu_count, start_cpu_mpidr, pad[2];
++} a11_reset_trace __attribute__((aligned(64)));
++_Static_assert(sizeof(struct a11_reset_trace) == 64, "one cache line");
++
+ static uint32_t psci_smp_cpu_stage[MAX_CPUS];   /* PSCI_SMP_CPU_*, by cpu number */
+ static uint32_t psci_smp_started;               /* a bit per core that CPU_ON was granted for */
+ 
+@@ -114,6 +191,9 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
+ 	register uint64_t x2 __asm__("x2") = arg2;
+ 	register uint64_t x3 __asm__("x3") = arg3;
+ 
++	if (psci_smp_apple_a11 || psci_smp_hvc == 2u) {
++		return -1;
++	}
+ 	if (psci_smp_hvc) {
+ 		__asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+                     "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+@@ -134,8 +214,13 @@ static const char *psci_error(int64_t status);
+ void
+ psci_system_reset(void)
+ {
+-	int64_t status = psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
++	int64_t status;
+ 
++	if (psci_smp_apple_a11) {
++		printf("psci: apple-a11 has no PSCI SYSTEM_RESET\n");
++		return;
++	}
++	status = psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
+ 	printf("psci: SYSTEM_RESET was refused: %s\n", psci_error(status));
+ }
+ 
+@@ -150,17 +235,483 @@ psci_error(int64_t status)
+ 	return (status <= 0 && status > -(int64_t)(sizeof(names) / sizeof(names[0]))) ? names[-status] : "?";
+ }
+ 
++static vm_offset_t
++apple_a11_cpu_impl_va(int cpu)
++{
++	const ml_topology_info_t *topo = ml_get_topology_info();
++
++	if (cpu < 0 || cpu >= MAX_CPUS || (unsigned int)cpu >= topo->num_cpus) {
++		return 0;
++	}
++	if (apple_cpu_impl_va[cpu] != 0) {
++		return apple_cpu_impl_va[cpu];
++	}
++	if (topo->cpus[cpu].cpu_IMPL_regs != 0) {
++		apple_cpu_impl_va[cpu] = topo->cpus[cpu].cpu_IMPL_regs;
++		return apple_cpu_impl_va[cpu];
++	}
++	if (topo->cpus[cpu].cpu_IMPL_pa != 0) {
++		vm_size_t len = topo->cpus[cpu].cpu_IMPL_len ? (vm_size_t)topo->cpus[cpu].cpu_IMPL_len : 0x10000u;
++		apple_cpu_impl_va[cpu] = ml_io_map((vm_offset_t)topo->cpus[cpu].cpu_IMPL_pa, len);
++	}
++	return apple_cpu_impl_va[cpu];
++}
++
++static uint16_t
++apple_pmgr_dev_id(const struct apple_pmgr_device *dev)
++{
++	return apple_pmgr_u8id ? dev->id1 : dev->id2;
++}
++
++static const struct apple_pmgr_device *
++apple_pmgr_find_id(uint16_t id)
++{
++	for (uint32_t i = 0; i < apple_pmgr_dev_count; i++) {
++		if (apple_pmgr_dev_id(&apple_pmgr_devs[i]) == id) {
++			return &apple_pmgr_devs[i];
++		}
++	}
++	return NULL;
++}
++
++static vm_offset_t
++apple_pmgr_dev_va(const struct apple_pmgr_device *dev, uint64_t *pa_out)
++{
++	if ((dev->flags & APPLE_PMGR_FLAG_VIRTUAL) != 0) {
++		return 0;
++	}
++	uint32_t idx = apple_pmgr_use_group ? dev->group_and_offset.group : dev->psreg_idx;
++	uint32_t doff = apple_pmgr_use_group ? dev->group_and_offset.offset : ((uint32_t)dev->addr_offset << 3);
++	if (idx >= apple_pmgr_ps_reg_count) {
++		return 0;
++	}
++	uint32_t ridx = apple_pmgr_ps_regs[idx].reg_idx;
++	if (ridx >= apple_pmgr_reg_count) {
++		return 0;
++	}
++	uint64_t reg_rel = (uint64_t)apple_pmgr_ps_regs[idx].off + doff;
++	uint64_t pa = (uint64_t)pe_arm_get_soc_base_phys() + apple_pmgr_regs[ridx].off + reg_rel;
++	if (pa_out != NULL) {
++		*pa_out = pa;
++	}
++	if (ridx == 0 && apple_pmgr_base != 0 && reg_rel + 4u <= apple_pmgr_base_len) {
++		return apple_pmgr_base + (vm_offset_t)reg_rel;
++	}
++	uint64_t pa_page = pa & ~0x3fffULL;
++	for (uint32_t i = 0; i < apple_pmgr_page_count; i++) {
++		if (apple_pmgr_pages[i].pa_page == pa_page) {
++			return apple_pmgr_pages[i].va_page + (vm_offset_t)(pa & 0x3fffULL);
++		}
++	}
++	if (apple_pmgr_page_count >= APPLE_PMGR_MAX_PAGES) {
++		return 0;
++	}
++	vm_offset_t va_page = ml_io_map((vm_offset_t)pa_page, 0x4000u);
++	if (va_page == 0) {
++		return 0;
++	}
++	apple_pmgr_pages[apple_pmgr_page_count].pa_page = pa_page;
++	apple_pmgr_pages[apple_pmgr_page_count].va_page = va_page;
++	apple_pmgr_page_count++;
++	return va_page + (vm_offset_t)(pa & 0x3fffULL);
++}
++
++static bool
++apple_pmgr_str_has(const char name[16], const char *sub)
++{
++	size_t slen = strlen(sub);
++	for (size_t i = 0; i + slen <= 16 && name[i] != '\0'; i++) {
++		if (strncmp(&name[i], sub, slen) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static int
++apple_pmgr_enable_id(uint16_t id, int depth)
++{
++	const struct apple_pmgr_device *dev;
++	uint16_t p[2];
++
++	if (id == 0 || depth > 8) {
++		return -1;
++	}
++	dev = apple_pmgr_find_id(id);
++	if (dev == NULL) {
++		return -1;
++	}
++	if (apple_pmgr_u8id) {
++		p[0] = dev->u8id.parent[0];
++		p[1] = dev->u8id.parent[1];
++	} else {
++		p[0] = dev->u16id.parent[0];
++		p[1] = dev->u16id.parent[1];
++	}
++	for (int i = 0; i < 2; i++) {
++		if (p[i] != 0) {
++			(void)apple_pmgr_enable_id(p[i], depth + 1);
++		}
++	}
++	if ((dev->flags & APPLE_PMGR_FLAG_VIRTUAL) != 0) {
++		return 0;
++	}
++	uint64_t pa = 0;
++	vm_offset_t va = apple_pmgr_dev_va(dev, &pa);
++	if (va == 0) {
++		return -1;
++	}
++	uint32_t before = *(volatile uint32_t *)va;
++	if (APPLE_PMGR_PS_TARGET(before) == APPLE_PMGR_PS_ACTIVE &&
++	    APPLE_PMGR_PS_ACTUAL(before) == APPLE_PMGR_PS_ACTIVE) {
++		return 0;
++	}
++	uint32_t val = (before & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_WAS_CLKGATED |
++	    APPLE_PMGR_WAS_PWRGATED | 0xfu)) | APPLE_PMGR_PS_ACTIVE;
++	*(volatile uint32_t *)va = val;
++	__builtin_arm_dsb(DSB_SY);
++	uint32_t cur = before;
++	for (int i = 0; i < 10000; i++) {
++		cur = *(volatile uint32_t *)va;
++		if (APPLE_PMGR_PS_ACTUAL(cur) == APPLE_PMGR_PS_ACTIVE) {
++			char line[128];
++			snprintf(line, sizeof(line), "hakios: a11 pmgr on %.16s (pa=0x%llx): 0x%x -> 0x%x\n",
++			    dev->name, pa, before, cur);
++			loader_log_line(line);
++			return 0;
++		}
++		delay_for_interval(1, NSEC_PER_USEC);
++	}
++	{
++		char line[128];
++		snprintf(line, sizeof(line), "hakios: a11 pmgr TIMEOUT %.16s (pa=0x%llx): 0x%x -> 0x%x\n",
++		    dev->name, pa, before, cur);
++		loader_log_line(line);
++	}
++	return -1;
++}
++
++static void
++apple_pmgr_enable_name_exact(const char *target)
++{
++	for (uint32_t i = 0; i < apple_pmgr_dev_count; i++) {
++		if (strncmp(apple_pmgr_devs[i].name, target, 16) == 0) {
++			(void)apple_pmgr_enable_id(apple_pmgr_dev_id(&apple_pmgr_devs[i]), 0);
++		}
++	}
++}
++
++static void
++apple_pmgr_enable_cpu(int cpu, uint32_t phys_id)
++{
++	DTEntry cpus_entry, child;
++	OpaqueDTEntryIterator iter;
++	void const *prop;
++	unsigned int size;
++
++	if (SecureDTLookupEntry(NULL, "/cpus", &cpus_entry) == kSuccess &&
++	    SecureDTInitEntryIterator(cpus_entry, &iter) == kSuccess) {
++		while (SecureDTIterateEntries(&iter, &child) == kSuccess) {
++			uint32_t creg = 0;
++			if (SecureDTGetProperty(child, "reg", &prop, &size) != kSuccess || size < 4) {
++				continue;
++			}
++			memcpy(&creg, prop, 4);
++			if (creg != phys_id) {
++				continue;
++			}
++			if (SecureDTGetProperty(child, "clock-gates", &prop, &size) == kSuccess && size >= 4) {
++				for (unsigned int off = 0; off + 4 <= size; off += 4) {
++					uint32_t gid = 0;
++					memcpy(&gid, (const uint8_t *)prop + off, 4);
++					(void)apple_pmgr_enable_id((uint16_t)(gid & 0xffffu), 0);
++				}
++			}
++			break;
++		}
++	}
++	(void)cpu;
++}
++
++static uint32_t
++apple_pmgr_get_feature(DTEntry pmgr_entry, const char *name)
++{
++	void const *prop;
++	unsigned int size;
++	uint32_t val = 0;
++
++	if (SecureDTGetProperty(pmgr_entry, name, &prop, &size) == kSuccess && size >= 4) {
++		memcpy(&val, prop, 4);
++	}
++	return val;
++}
++
++static int
++apple_a11_set_pstate(vm_offset_t cluster_va, const char *name, uint32_t pstate)
++{
++	volatile uint64_t *reg = (volatile uint64_t *)(cluster_va + 0x20020u);
++	uint64_t val = *reg;
++
++	if ((val & 0x1fULL) == pstate) {
++		return 0;
++	}
++	val &= ~((0xfULL << 12) | 0x1fULL);
++	val |= (1ULL << 25) | ((uint64_t)pstate << 12) | (uint64_t)pstate;
++	*reg = val;
++	__builtin_arm_dsb(DSB_SY);
++	for (int i = 0; i < 50000; i++) {
++		if ((*reg & (1ULL << 31)) == 0) {
++			return 0;
++		}
++		delay_for_interval(1, NSEC_PER_USEC);
++	}
++	char line[128];
++	snprintf(line, sizeof(line), "hakios: a11 cpufreq %s pstate %u TIMEOUT val=0x%llx\n",
++	    name, pstate, *reg);
++	loader_log_line(line);
++	return -1;
++}
++
++static void
++apple_a11_cpufreq_init(DTEntry pmgr_entry)
++{
++	static const struct {
++		const char *name;
++		uint64_t pa;
++		uint32_t apsc_ps;
++		uint32_t def_ps;
++		uint32_t volt_off;
++	} clusters[2] = {
++		{ "ECPU", 0x208e00000ULL, 2u, 6u, 0xa0000u },
++		{ "PCPU", 0x208e80000ULL, 2u, 7u, 0u },
++	};
++	uint32_t has_apsc = apple_pmgr_get_feature(pmgr_entry, "cpu-apsc");
++	uint32_t has_relock = apple_pmgr_get_feature(pmgr_entry, "cpu-fixed-freq-pll-relock");
++	char line[160];
++
++	(void)apple_pmgr_enable_name_exact("SPMI");
++	snprintf(line, sizeof(line), "hakios: a11 cpufreq: apsc=%u relock=%u\n", has_apsc, has_relock);
++	loader_log_line(line);
++
++	for (int i = 0; i < 2; i++) {
++		vm_offset_t cva = ml_io_map((vm_offset_t)clusters[i].pa, 0x30000u);
++		if (cva == 0) {
++			continue;
++		}
++		snprintf(line, sizeof(line), "hakios: a11 cpufreq %s pre-read va=%p\n",
++		    clusters[i].name, (void *)cva);
++		loader_log_line(line);
++		__builtin_arm_dsb(DSB_SY);
++
++		volatile uint64_t *psreg = (volatile uint64_t *)(cva + 0x20020u);
++		uint64_t before = *psreg;
++		__builtin_arm_dsb(DSB_SY);
++
++		(void)apple_a11_set_pstate(cva, clusters[i].name, clusters[i].apsc_ps);
++
++		uint64_t f = *psreg;
++		if (has_apsc) {
++			f &= ~(1ULL << 22);
++		} else {
++			f |= (1ULL << 22);
++		}
++		*psreg = f;
++		__builtin_arm_dsb(DSB_SY);
++		for (int t = 0; t < 50000; t++) {
++			if ((*psreg & (1ULL << 7)) == 0) {
++				break;
++			}
++			delay_for_interval(1, NSEC_PER_USEC);
++		}
++
++		f = *psreg;
++		if (has_relock) {
++			f |= (1ULL << 42);
++		} else {
++			f &= ~(1ULL << 42);
++		}
++		*psreg = f;
++		__builtin_arm_dsb(DSB_SY);
++
++		if (clusters[i].volt_off != 0 && clusters[i].volt_off + 4u <= apple_pmgr_base_len) {
++			*(volatile uint32_t *)(apple_pmgr_base + clusters[i].volt_off) = 1u;
++			__builtin_arm_dsb(DSB_SY);
++		}
++
++		(void)apple_a11_set_pstate(cva, clusters[i].name, clusters[i].def_ps);
++		uint64_t after = *psreg;
++		snprintf(line, sizeof(line), "hakios: a11 cpufreq %s: 0x%llx -> 0x%llx\n",
++		    clusters[i].name, before, after);
++		loader_log_line(line);
++	}
++}
++
++static void
++apple_pmgr_parse_dt(DTEntry pmgr_entry)
++{
++	void const *prop;
++	unsigned int size;
++
++	if (SecureDTGetProperty(pmgr_entry, "reg", &prop, &size) == kSuccess && size >= 16) {
++		uint32_t cnt = size / 16;
++		if (cnt > APPLE_PMGR_MAX_REGS) {
++			cnt = APPLE_PMGR_MAX_REGS;
++		}
++		for (uint32_t i = 0; i < cnt; i++) {
++			memcpy(&apple_pmgr_regs[i], (const uint8_t *)prop + i * 16, 16);
++		}
++		apple_pmgr_reg_count = cnt;
++	}
++
++	if (SecureDTGetProperty(pmgr_entry, "ps-regs", &prop, &size) == kSuccess && size >= 12) {
++		apple_pmgr_use_group = false;
++	} else if (SecureDTGetProperty(pmgr_entry, "ps-groups", &prop, &size) == kSuccess && size >= 12) {
++		apple_pmgr_use_group = true;
++	} else {
++		prop = NULL;
++		size = 0;
++	}
++	if (prop != NULL && size >= 12) {
++		uint32_t cnt = size / 12;
++		if (cnt > APPLE_PMGR_MAX_PS_REGS) {
++			cnt = APPLE_PMGR_MAX_PS_REGS;
++		}
++		for (uint32_t i = 0; i < cnt; i++) {
++			memcpy(&apple_pmgr_ps_regs[i], (const uint8_t *)prop + i * 12, 12);
++		}
++		apple_pmgr_ps_reg_count = cnt;
++	}
++
++	if (SecureDTGetProperty(pmgr_entry, "devices", &prop, &size) == kSuccess &&
++	    size >= sizeof(struct apple_pmgr_device)) {
++		uint32_t cnt = size / (unsigned int)sizeof(struct apple_pmgr_device);
++		if (cnt > APPLE_PMGR_MAX_DEVS) {
++			cnt = APPLE_PMGR_MAX_DEVS;
++		}
++		for (uint32_t i = 0; i < cnt; i++) {
++			memcpy(&apple_pmgr_devs[i], (const uint8_t *)prop + i * sizeof(struct apple_pmgr_device),
++			    sizeof(struct apple_pmgr_device));
++		}
++		apple_pmgr_dev_count = cnt;
++		if (cnt >= 2) {
++			apple_pmgr_u8id = (apple_pmgr_devs[0].id1 != apple_pmgr_devs[1].id1);
++		}
++	}
++
++	{
++		char line[140];
++		snprintf(line, sizeof(line),
++		    "hakios: a11 pmgr dt regs=%u ps=%u devs=%u u8=%d grp=%d\n",
++		    apple_pmgr_reg_count, apple_pmgr_ps_reg_count, apple_pmgr_dev_count,
++		    apple_pmgr_u8id ? 1 : 0, apple_pmgr_use_group ? 1 : 0);
++		loader_log_line(line);
++	}
++
++	char dline[160];
++	size_t pos = (size_t)snprintf(dline, sizeof(dline), "hakios: a11 pmgr early:");
++	unsigned int logged = 0;
++	for (uint32_t i = 0; i < apple_pmgr_dev_count && logged < 36; i++) {
++		const struct apple_pmgr_device *d = &apple_pmgr_devs[i];
++		uint16_t did = apple_pmgr_dev_id(d);
++		bool want = (did <= 16) || (did >= 45 && did <= 65) || (did >= 155 && did <= 185) ||
++		    apple_pmgr_str_has(d->name, "SPMI") || apple_pmgr_str_has(d->name, "CPM") ||
++		    apple_pmgr_str_has(d->name, "CPU");
++		if (!want) {
++			continue;
++		}
++		uint64_t pa = 0;
++		vm_offset_t va = apple_pmgr_dev_va(d, &pa);
++		uint32_t val = va ? *(volatile uint32_t *)va : 0xdeadbeefu;
++		int n = snprintf(dline + pos, sizeof(dline) - pos, " %u:%.10s=%x", did, d->name, val);
++		if (n <= 0 || pos + (size_t)n >= sizeof(dline) - 2) {
++			snprintf(dline + pos, sizeof(dline) - pos, "\n");
++			loader_log_line(dline);
++			pos = (size_t)snprintf(dline, sizeof(dline), "hakios: a11 pmgr early:");
++			n = snprintf(dline + pos, sizeof(dline) - pos, " %u:%.10s=%x", did, d->name, val);
++		}
++		if (n > 0 && pos + (size_t)n < sizeof(dline) - 2) {
++			pos += (size_t)n;
++		}
++		logged++;
++	}
++	if (logged > 0) {
++		snprintf(dline + pos, sizeof(dline) - pos, "\n");
++		loader_log_line(dline);
++	}
++}
++
+ void
+ psci_smp_init(void)
+ {
+-	DTEntry chosen;
++	DTEntry chosen, pmgr_entry, psci_entry, cpus_entry;
+ 	void const *prop;
+ 	unsigned int size;
++	uint64_t midr = __builtin_arm_rsr64("MIDR_EL1");
+ 
+ 	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
+ 	    SecureDTGetProperty(chosen, "psci-method", &prop, &size) == kSuccess &&
+ 	    size >= 3 && strncmp((const char *)prop, "hvc", 3) == 0) {
+ 		psci_smp_hvc = 1;
++	} else if (((midr >> 24) & 0xffu) == 0x61u &&
++	    SecureDTLookupEntry(NULL, "/psci", &psci_entry) != kSuccess &&
++	    SecureDTLookupEntry(NULL, "/arm-io/pmgr", &pmgr_entry) == kSuccess &&
++	    SecureDTGetProperty(pmgr_entry, "reg", &prop, &size) == kSuccess &&
++	    size >= 2 * sizeof(uint64_t)) {
++		uint64_t r[2];
++		memcpy(r, prop, sizeof(r));
++		if (r[1] >= 0xd4020u) {
++			apple_pmgr_base_len = (vm_size_t)r[1];
++			apple_pmgr_base = ml_io_map((vm_offset_t)(pe_arm_get_soc_base_phys() + r[0]),
++			    apple_pmgr_base_len);
++			if (apple_pmgr_base != 0) {
++				psci_smp_apple_a11 = true;
++				psci_smp_hvc = 2;
++				CleanPoC_DcacheRegion((vm_offset_t)&psci_smp_hvc, sizeof(psci_smp_hvc));
++				char aline[140];
++				snprintf(aline, sizeof(aline), "hakios: psci_smp_init: apple-a11 pmgr=%p d4000=[%x,%x,%x,%x,%x,%x]\n",
++				    (void *)apple_pmgr_base,
++				    *(volatile uint32_t *)(apple_pmgr_base + 0xd4000u),
++				    *(volatile uint32_t *)(apple_pmgr_base + 0xd4004u),
++				    *(volatile uint32_t *)(apple_pmgr_base + 0xd4008u),
++				    *(volatile uint32_t *)(apple_pmgr_base + 0xd400cu),
++				    *(volatile uint32_t *)(apple_pmgr_base + 0xd4010u),
++				    *(volatile uint32_t *)(apple_pmgr_base + 0xd4014u));
++				loader_log_line(aline);
++
++				apple_pmgr_parse_dt(pmgr_entry);
++				apple_a11_cpufreq_init(pmgr_entry);
++
++				if (SecureDTLookupEntry(NULL, "/cpus", &cpus_entry) == kSuccess) {
++					OpaqueDTEntryIterator iter;
++					DTEntry child;
++					char cline[160];
++					size_t cpos = (size_t)snprintf(cline, sizeof(cline), "hakios: a11 cpus:");
++					if (SecureDTInitEntryIterator(cpus_entry, &iter) == kSuccess) {
++						int idx = 0;
++						while (SecureDTIterateEntries(&iter, &child) == kSuccess && idx < 8) {
++							uint32_t reg = 0, ct = 0, cg = 0;
++							if (SecureDTGetProperty(child, "reg", &prop, &size) == kSuccess && size >= 4) {
++								memcpy(&reg, prop, 4);
++							}
++							if (SecureDTGetProperty(child, "cluster-type", &prop, &size) == kSuccess && size >= 1) {
++								ct = *(const uint8_t *)prop;
++							}
++							if (SecureDTGetProperty(child, "clock-gates", &prop, &size) == kSuccess && size >= 4) {
++								memcpy(&cg, prop, 4);
++							}
++							int n = snprintf(cline + cpos, sizeof(cline) - cpos, " %d(r%x,%c,g%x)",
++							    idx, reg, ct ? (char)ct : '?', cg);
++							if (n > 0 && cpos + (size_t)n < sizeof(cline) - 2) {
++								cpos += (size_t)n;
++							}
++							idx++;
++						}
++					}
++					snprintf(cline + cpos, sizeof(cline) - cpos, "\n");
++					loader_log_line(cline);
++				}
++			}
++		}
+ 	}
+ 	{
+ 		extern void loader_log_line(const char *line);
+@@ -201,7 +752,7 @@ psci_smp_cpu_running(void)
+ static void
+ psci_smp_clean_segment(const char *name)
+ {
+-	unsigned long size = 0;
++	unsigned long size;
+ 	vm_offset_t start = (vm_offset_t)getsegdatafromheader(&_mh_execute_header, name, &size);
+ 
+ 	if (start != 0 && size != 0) {
+@@ -209,6 +760,33 @@ psci_smp_clean_segment(const char *name)
+ 	}
+ }
+ 
++static bool
++psci_smp_poll_wait(int cpu, uint32_t phys_id, uint64_t ms, uint32_t *stage_out)
++{
++	uint64_t now, deadline;
++	uint32_t stage = 0;
++
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	do {
++		stage = os_atomic_load(&psci_smp_cpu_stage[cpu], acquire);
++		if (stage >= PSCI_SMP_CPU_RUNNING) {
++			*stage_out = stage;
++			return true;
++		}
++		FlushPoC_DcacheRegion((vm_offset_t)&psci_smp_start_fault, sizeof(psci_smp_start_fault));
++		if (psci_smp_start_fault.valid != 0 &&
++		    (psci_smp_apple_a11 || (psci_smp_start_fault.mpidr & 0xFFFFFF) == (phys_id & 0xFFFFFF))) {
++			*stage_out = stage;
++			return true;
++		}
++		delay_for_interval(1, NSEC_PER_MSEC);
++		now = mach_absolute_time();
++	} while (now < deadline);
++
++	*stage_out = stage;
++	return false;
++}
++
+ /*
+  * Start a registered processor: the platform's half of cpu_start(). Waits until the core has
+  * joined the scheduler, and says what became of it if it has not: on a phone the log is all
+@@ -218,9 +796,8 @@ kern_return_t
+ psci_smp_start_cpu(int cpu)
+ {
+ 	cpu_data_t *cdp = cpu_datap(cpu);
+-	uint32_t phys_id = cdp->cpu_phys_id, stage;
++	uint32_t phys_id = cdp->cpu_phys_id, stage = 0;
+ 	uint64_t entry = ml_static_vtop((vm_offset_t)&LowResetVectorBase);
+-	uint64_t now, deadline;
+ 	int64_t status;
+ 	bool faulted = false;
+ 	static bool psci_smp_init_done;
+@@ -239,6 +816,8 @@ psci_smp_start_cpu(int cpu)
+ 	 * Clean, not flush: the processors that are running keep using all of it.
+ 	 */
+ 	psci_smp_start_fault.valid = 0;
++	memset(&a11_reset_trace, 0, sizeof(a11_reset_trace));
++	CleanPoC_DcacheRegion((vm_offset_t)&a11_reset_trace, sizeof(a11_reset_trace));
+ 	psci_smp_clean_segment("__TEXT");
+ 	psci_smp_clean_segment("__DATA_CONST");
+ 	psci_smp_clean_segment("__TEXT_EXEC");
+@@ -259,58 +838,112 @@ psci_smp_start_cpu(int cpu)
+ 	 * not told to stop.
+ 	 */
+ 	os_atomic_or(&psci_smp_started, 1u << cpu, release);
+-	{
+-		extern void loader_log_line(const char *line);
+-		char line[120];
+-		snprintf(line, sizeof(line), "hakios: psci CPU_ON cpu %d (MPIDR 0x%x) at 0x%llx, kernel entry 0x%llx\n", cpu,
+-		    phys_id, psci_smp_loader_entry ? psci_smp_loader_entry : entry, entry);
++	if (psci_smp_apple_a11) {
++		vm_offset_t impl_va = apple_a11_cpu_impl_va(cpu);
++		if (impl_va == 0 || apple_pmgr_base == 0) {
++			os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);
++			os_atomic_store(&psci_smp_cpu_stage[cpu], 0, release);
++			printf("a11-smp: cpu %d missing cpu-impl-reg (%p) or pmgr (%p)\n",
++			    cpu, (void *)impl_va, (void *)apple_pmgr_base);
++			return KERN_FAILURE;
++		}
++		uint32_t core = phys_id & 0xffu;
++		uint32_t cluster = (phys_id >> 8) & 0x7u;
++		uint64_t want_rvbar = entry & 0x0000FFFFFFFFF000ULL;
++		char line[192];
++
++		apple_pmgr_enable_cpu(cpu, phys_id);
++
++		uint64_t old_rvbar = *(volatile uint64_t *)impl_va;
++		__builtin_arm_dsb(DSB_SY);
++		*(volatile uint64_t *)impl_va = want_rvbar;
++		__builtin_arm_dsb(DSB_SY);
++		uint64_t new_rvbar = *(volatile uint64_t *)impl_va;
++		__builtin_arm_dsb(DSB_SY);
++
++		uint32_t sys_bit = 1u << (4u * cluster + core);
++		uint32_t cls_bit = 1u << core;
++		*(volatile uint32_t *)(apple_pmgr_base + 0xd4004u) = sys_bit;
++		__builtin_arm_dsb(DSB_SY);
++		*(volatile uint32_t *)(apple_pmgr_base + 0xd4008u + 4u * cluster) = cls_bit;
++		__builtin_arm_dsb(DSB_SY);
++
++		snprintf(line, sizeof(line),
++		    "hakios: a11 cpu %d (r%x) rvbar 0x%llx->0x%llx sys=0x%x cls=0x%x@+%x\n",
++		    cpu, phys_id, old_rvbar, new_rvbar, sys_bit, cls_bit, 8u + 4u * cluster);
+ 		loader_log_line(line);
+-	}
+-	if (psci_smp_loader_entry != 0) {
+-		status = psci_call(PSCI_CPU_ON, phys_id, psci_smp_loader_entry, entry);
+-	} else {
+-		status = psci_call(PSCI_CPU_ON, phys_id, entry, 0);
+-	}
+-	if (status != 0) {
+-		os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);
+-		os_atomic_store(&psci_smp_cpu_stage[cpu], 0, release);
+-		printf("psci: cpu %d (MPIDR 0x%x) was not started: the firmware answers %lld (%s)\n",
+-		    cpu, phys_id, status, psci_error(status));
+-		return KERN_FAILURE;
+-	}
+ 
+-	clock_interval_to_deadline(PSCI_SMP_START_SECONDS, NSEC_PER_SEC, &deadline);
+-	do {
+-		stage = os_atomic_load(&psci_smp_cpu_stage[cpu], acquire);
+-		if (stage >= PSCI_SMP_CPU_RUNNING) {
+-			return KERN_SUCCESS;
++		if (psci_smp_poll_wait(cpu, phys_id, 2000, &stage)) {
++			if (stage >= PSCI_SMP_CPU_RUNNING) {
++				snprintf(line, sizeof(line), "hakios: a11 cpu %d ONLINE\n", cpu);
++				loader_log_line(line);
++				return KERN_SUCCESS;
++			}
++			faulted = true;
+ 		}
+-		/* memory, not this processor's copy of it */
+-		FlushPoC_DcacheRegion((vm_offset_t)&psci_smp_start_fault, sizeof(psci_smp_start_fault));
+-		/*
+-		 * ... and the note of this core, by its MPIDR (Aff2 to Aff0, as the reset vector compares them): one
+-		 * whose start was given up on earlier can take its exception only now, while this one is waited for.
+-		 */
+-		faulted = psci_smp_start_fault.valid != 0 && (psci_smp_start_fault.mpidr & 0xFFFFFF) == (phys_id & 0xFFFFFF);
+-		if (faulted) {
+-			break;
++		status = 0;
++	} else {
++		{
++			extern void loader_log_line(const char *line);
++			char line[120];
++			snprintf(line, sizeof(line), "hakios: psci CPU_ON cpu %d (MPIDR 0x%x) at 0x%llx, kernel entry 0x%llx\n", cpu,
++			    phys_id, psci_smp_loader_entry ? psci_smp_loader_entry : entry, entry);
++			loader_log_line(line);
+ 		}
+-		delay_for_interval(1, NSEC_PER_MSEC);
+-		now = mach_absolute_time();
+-	} while (now < deadline);
++		if (psci_smp_loader_entry != 0) {
++			status = psci_call(PSCI_CPU_ON, phys_id, psci_smp_loader_entry, entry);
++		} else {
++			status = psci_call(PSCI_CPU_ON, phys_id, entry, 0);
++		}
++		if (status != 0) {
++			os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);
++			os_atomic_store(&psci_smp_cpu_stage[cpu], 0, release);
++			printf("psci: cpu %d (MPIDR 0x%x) was not started: the firmware answers %lld (%s)\n",
++			    cpu, phys_id, status, psci_error(status));
++			return KERN_FAILURE;
++		}
++		if (psci_smp_poll_wait(cpu, phys_id, PSCI_SMP_START_SECONDS * 1000u, &stage)) {
++			if (stage >= PSCI_SMP_CPU_RUNNING) {
++				return KERN_SUCCESS;
++			}
++			faulted = true;
++		}
++	}
+ 
+ 	if (faulted) {
+ 		struct psci_smp_start_fault *f = &psci_smp_start_fault;
+ 		uint64_t to_virtual = gVirtBase - gPhysBase;
++		char line[200];
+ 
++		snprintf(line, sizeof(line),
++		    "hakios: cpu %d (MPIDR 0x%llx) fault ESR=0x%llx ELR=0x%llx FAR=0x%llx LR=0x%llx\n",
++		    cpu, f->mpidr, f->esr, f->elr, f->far, f->lr);
++		loader_log_line(line);
+ 		printf("psci: cpu %d (MPIDR 0x%llx) took an exception on its way in and has switched itself off: "
+ 		    "ESR 0x%llx ELR 0x%llx FAR 0x%llx LR 0x%llx SP 0x%llx (ELR and LR as kernel addresses: 0x%llx 0x%llx)\n",
+ 		    cpu, f->mpidr, f->esr, f->elr, f->far, f->lr, f->sp, f->elr + to_virtual, f->lr + to_virtual);
+ 		os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);        /* nothing of it is left to stop */
+ 	} else {
+-		printf("psci: cpu %d (MPIDR 0x%x) was started %d seconds ago and has not joined: %s\n",
+-		    cpu, phys_id, PSCI_SMP_START_SECONDS,
+-		    stage >= PSCI_SMP_CPU_IN_KERNEL ? "it got as far as arm_init_cpu()" : "no sign of it since the firmware took the request");
++		if (psci_smp_apple_a11) {
++			char line[192];
++			FlushPoC_DcacheRegion((vm_offset_t)&a11_reset_trace, sizeof(a11_reset_trace));
++			snprintf(line, sizeof(line),
++			    "hakios: a11 cpu %d TIMEOUT stage=%u tr=[%llu:%llx,%llu:%llx,%llu:%llx] pmgr=[%x,%x,%x,%x,%x]\n",
++			    cpu, stage, a11_reset_trace.count, a11_reset_trace.last_mpidr,
++			    a11_reset_trace.skip_count, a11_reset_trace.skip_mpidr,
++			    a11_reset_trace.start_cpu_count, a11_reset_trace.start_cpu_mpidr,
++			    *(volatile uint32_t *)(apple_pmgr_base + 0xd4000u),
++			    *(volatile uint32_t *)(apple_pmgr_base + 0xd4004u),
++			    *(volatile uint32_t *)(apple_pmgr_base + 0xd4008u),
++			    *(volatile uint32_t *)(apple_pmgr_base + 0xd400cu),
++			    *(volatile uint32_t *)(apple_pmgr_base + 0xd4010u));
++			loader_log_line(line);
++			printf("%s", line);
++		} else {
++			printf("psci: cpu %d (MPIDR 0x%x) was started %d seconds ago and has not joined: %s\n",
++			    cpu, phys_id, PSCI_SMP_START_SECONDS,
++			    stage >= PSCI_SMP_CPU_IN_KERNEL ? "it got as far as arm_init_cpu()" : "no sign of it since the firmware took the request");
++		}
+ 	}
+ 	return KERN_FAILURE;
+ }
+@@ -332,7 +965,15 @@ psci_smp_switch_off(bool system_ends)
+ 	os_atomic_store(&psci_smp_cpu_stage[cpu_number()], PSCI_SMP_CPU_OFF, release);
+ 	__builtin_arm_dsb(DSB_SY);
+ 
+-	(void) psci_call(PSCI_CPU_OFF, 0, 0, 0);
++	if (psci_smp_apple_a11 && apple_pmgr_base != 0) {
++		uint32_t phys_id = getCpuDatap()->cpu_phys_id;
++		uint32_t core = phys_id & 0xffu;
++		uint32_t cluster = (phys_id >> 8) & 0x7u;
++		*(volatile uint32_t *)(apple_pmgr_base + 0xd4000u) = (1u << (4u * cluster + core));
++		__builtin_arm_dsb(DSB_SY);
++	} else {
++		(void) psci_call(PSCI_CPU_OFF, 0, 0, 0);
++	}
+ 	for (;;) {
+ 		__builtin_arm_wfi();    /* the firmware refused: stay out of the way all the same */
+ 	}
+@@ -441,6 +1082,9 @@ psci_smp_stop_others(void)
+ 		}
+ 		while (now < deadline) {
+ 			if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) == PSCI_SMP_CPU_OFF) {
++				if (psci_smp_apple_a11) {
++					break;
++				}
+ 				/* it has said it is going; the firmware knows when it has gone (if it can tell at all) */
+ 				int64_t state = psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0);
+ 
+@@ -451,7 +1095,7 @@ psci_smp_stop_others(void)
+ 			now = mach_absolute_time();
+ 		}
+ 		if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) != PSCI_SMP_CPU_OFF &&
+-		    psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0) != PSCI_AFFINITY_OFF) {
++		    (psci_smp_apple_a11 || psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0) != PSCI_AFFINITY_OFF)) {
+ 			psci_smp_note(" did not stop: it is left running\n", cpu);
+ 		}
+ 	}
+@@ -575,9 +1219,13 @@ psci_smp_sleep_boot_cpu(void)
+ 		while (other->cpu_sleep_token != ARM_CPU_ON_SLEEP_PATH && psci_sleep_counter() < until) {
+ 			;
+ 		}
+-		do {
+-			state = psci_call(PSCI_AFFINITY_INFO, other->cpu_phys_id, 0, 0);
+-		} while (state != PSCI_AFFINITY_OFF && state >= 0 && psci_sleep_counter() < until);
++		if (psci_smp_apple_a11) {
++			state = (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) == PSCI_SMP_CPU_OFF) ? PSCI_AFFINITY_OFF : 0;
++		} else {
++			do {
++				state = psci_call(PSCI_AFFINITY_INFO, other->cpu_phys_id, 0, 0);
++			} while (state != PSCI_AFFINITY_OFF && state >= 0 && psci_sleep_counter() < until);
++		}
+ 		if (state != PSCI_AFFINITY_OFF && state >= 0) {
+ 			others_on++;
+ 		}
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 09a8cba..3bb2397 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -551,8 +551,17 @@ __dead2 __unused
+ static void
+ arm64_implementation_specific_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far)
+ {
+-#pragma unused (state, esr, far)
+-	panic_plain("Unhandled implementation specific error\n");
++	extern void loader_log_line(const char *line);
++	char line[160];
++	uint64_t pc = state ? get_saved_state_pc(state) : 0;
++	uint64_t lr = state ? get_saved_state_lr(state) : 0;
++
++	snprintf(line, sizeof(line),
++	    "hakios: serror/impdef cpu=%d pc=0x%llx lr=0x%llx esr=0x%llx far=0x%lx\n",
++	    cpu_number(), pc, lr, esr, (unsigned long)far);
++	loader_log_line(line);
++	panic_plain("Unhandled implementation specific error (esr=0x%llx far=0x%lx pc=0x%llx)\n",
++	    esr, (unsigned long)far, pc);
+ }
+ 
+ #if CONFIG_KERNEL_INTEGRITY
+@@ -3058,9 +3067,15 @@ sleh_irq(arm_saved_state_t *state)
+ #endif
+ }
+ 
++uint32_t hakios_fiq_count[64];
++
+ void
+ sleh_fiq(arm_saved_state_t *state)
+ {
++	int fiq_cpu = cpu_number();
++	if (fiq_cpu >= 0 && fiq_cpu < 64) {
++		hakios_fiq_count[fiq_cpu]++;
++	}
+ 	unsigned int type   = DBG_INTR_TYPE_UNKNOWN;
+ #if MACH_ASSERT
+ 	int preemption_level = sleh_get_preemption_level();
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
-index 266eef4..a301882 100644
+index 266eef4..895827a 100644
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
-@@ -125,6 +125,7 @@ LEXT(LowResetVectorBase)
+@@ -125,6 +125,16 @@ LEXT(LowResetVectorBase)
  	.align	7
  	.globl EXT(reset_vector)
  LEXT(reset_vector)
 +	mov		x28, x0								// Preserve boot_args in x28
++	mrs		x9, MPIDR_EL1
++	adrp	x10, EXT(a11_reset_trace)@page
++	add		x10, x10, EXT(a11_reset_trace)@pageoff
++	str		x9, [x10, #8]
++	ldr		x11, [x10]
++	add		x11, x11, #1
++	str		x11, [x10]
++	dc		cvac, x10
++	dsb		sy
  	// Preserve x0 for start_first_cpu, if called
  #if defined(GENERIC_PSCI_SMP)
  	/*
-@@ -226,7 +227,8 @@ Lfound_cpu_data_entry:
+@@ -167,11 +177,13 @@ LEXT(reset_vector)
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+ #if HAS_CLUSTER || defined(GENERIC_PSCI_SMP)
+ 	// (generic boards: some number their cores in Affinity1 and leave Affinity0 at zero;
+-	// a cpu data's phys id is both fields, as the device tree's "reg" has them)
++	// a cpu data's phys id is both fields, as the device tree's "reg" has them;
++	// Apple H10 P-cores encode coretype=1 in Aff2 while DT reg has Aff2=0)
+ 	and		x0, x15, #0xFFFFFF					// CPU number in Affinity0, cluster ID in Affinity1 and 2
+ #else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+ #endif
++Lscan_cpu_data_entries:
+ 	ldr		x1, [x19, CPU_DATA_ENTRIES]			// Load start of data entries
+ 	add		x3, x1, MAX_CPUS * 16				// end addr of data entries = start + (16 * MAX_CPUS)
+ Lcheck_cpu_data_entry:
+@@ -183,8 +195,16 @@ Lcheck_cpu_data_entry:
+ Lnext_cpu_data_entry:
+ 	add		x1, x1, #16					// Increment to the next cpu data entry
+ 	cmp		x1, x3
+-	b.eq	Lskip_cpu_reset_handler				// Not found
+-	b		Lcheck_cpu_data_entry	// loop
++	b.ne	Lcheck_cpu_data_entry
++#if HAS_CLUSTER || defined(GENERIC_PSCI_SMP)
++	and		x2, x15, #0xFFFF
++	cmp		x0, x2
++	b.eq	Lskip_cpu_reset_handler
++	mov		x0, x2
++	b		Lscan_cpu_data_entries
++#else
++	b		Lskip_cpu_reset_handler				// Not found
++#endif
+ Lfound_cpu_data_entry:
+ 
+ #ifdef APPLEEVEREST
+@@ -226,7 +246,17 @@ Lfound_cpu_data_entry:
  
  	blr		x0
  Lskip_cpu_reset_handler:
 -	b		.									// Hang if the handler is NULL or returns
++	mrs		x9, MPIDR_EL1
++	adrp	x10, EXT(a11_reset_trace)@page
++	add		x10, x10, EXT(a11_reset_trace)@pageoff
++	str		x9, [x10, #24]
++	ldr		x11, [x10, #16]
++	add		x11, x11, #1
++	str		x11, [x10, #16]
++	dc		cvac, x10
++	dsb		sy
 +	mov		x0, x28								// Restore boot_args
 +	b		EXT(start_first_cpu)				// First boot via IORVBAR: proceed to start_first_cpu
  
  	.align 3
  	.global EXT(LowResetVectorEnd)
-@@ -634,8 +636,12 @@ start_cpu:
+@@ -421,10 +451,12 @@ Lsecondary_early_exception:
+ 	str		x10, [x9]
+ 	dc		cvac, x9
+ 	dsb		sy
+-	// PSCI CPU_OFF, by the firmware's calling convention (psci_smp_hvc)
++	// PSCI CPU_OFF, by the firmware's calling convention (psci_smp_hvc: 0=smc, 1=hvc, 2=none)
+ 	adrp	x9, EXT(psci_smp_hvc)@page
+ 	add		x9, x9, EXT(psci_smp_hvc)@pageoff
+ 	ldr		w9, [x9]
++	cmp		w9, #2
++	b.eq	2f
+ 	mov		x0, #0x0002
+ 	movk	x0, #0x8400, lsl #16
+ 	cbnz	w9, 1f
+@@ -458,6 +490,15 @@ LEXT(resume_idle_cpu)
+ 	.align 2
+ 	.globl EXT(start_cpu)
+ LEXT(start_cpu)
++	mrs		x9, MPIDR_EL1
++	adrp	x10, EXT(a11_reset_trace)@page
++	add		x10, x10, EXT(a11_reset_trace)@pageoff
++	str		x9, [x10, #40]
++	ldr		x11, [x10, #32]
++	add		x11, x11, #1
++	str		x11, [x10, #32]
++	dc		cvac, x10
++	dsb		sy
+ 	adrp	lr, EXT(arm_init_cpu)@page
+ 	add		lr, lr, EXT(arm_init_cpu)@pageoff
+ 	b		start_cpu
+@@ -634,8 +675,12 @@ start_cpu:
  	ldr		x10, [x9, #16]
  	cmp		x10, #$0
  	b.ne	1f
@@ -2180,7 +3409,7 @@ index 266eef4..a301882 100644
  	mov		x2, #2
  	mov		x3, #$0
  	mrs		x11, SCTLR_EL1
-@@ -723,8 +729,7 @@ LEXT(start_first_cpu)
+@@ -723,8 +768,7 @@ LEXT(start_first_cpu)
  	// Invalidate all entries in the bootstrap page tables
  	mov		x0, #(ARM_TTE_EMPTY)				// Load invalid entry template
  	mov		x1, x25								// Start at V=P pagetable root
@@ -2190,7 +3419,7 @@ index 266eef4..a301882 100644
  
  Linvalidate_bootstrap:							// do {
  	str		x0, [x1], #(1 << TTE_SHIFT)			//   Invalidate and advance
-@@ -808,8 +813,18 @@ Lkernelcache_base_found:
+@@ -808,8 +852,18 @@ Lkernelcache_base_found:
  	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
  	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
  
@@ -2211,7 +3440,7 @@ index 266eef4..a301882 100644
  
  	LOADER_CHECKPOINT 3
  
-@@ -901,6 +916,8 @@ common_start:
+@@ -901,6 +955,8 @@ common_start:
  	 */
  	tlbi	vmalle1
  	ic		iallu
@@ -2220,7 +3449,7 @@ index 266eef4..a301882 100644
  #endif
  
  	/* If x21 is not 0, then this is either the start_cpu path or
-@@ -930,24 +947,40 @@ common_start:
+@@ -930,24 +986,40 @@ common_start:
  	add		x0, x0, x22									// Convert exception vector address to KVA
  	sub		x0, x0, x23
  1:
@@ -2328,10 +3557,18 @@ index 970a39a..bfaa743 100644
  		flags |= stackshot_device_after_first_unlock;
  	}
 diff --git a/osfmk/kern/machine.c b/osfmk/kern/machine.c
-index 6192ac6..55ec52c 100644
+index 6192ac6..e2e721d 100644
 --- a/osfmk/kern/machine.c
 +++ b/osfmk/kern/machine.c
-@@ -210,6 +210,13 @@ host_reboot(
+@@ -113,6 +113,7 @@ extern void (*dtrace_cpu_state_changed_hook)(int, boolean_t);
+ 
+ #if defined(__arm64__)
+ extern void wait_while_mp_kdp_trap(bool check_SIGPdebug);
++uint32_t hakios_cpu_reinit_stage[64];
+ #if CONFIG_SPTM
+ #include <arm64/sptm/pmap/pmap_data.h>
+ #else
+@@ -210,6 +211,13 @@ host_reboot(
  	}
  #endif
  
@@ -2345,6 +3582,108 @@ index 6192ac6..55ec52c 100644
  	if (options & HOST_REBOOT_UPSDELAY) {
  		// UPS power cutoff path
  		PEHaltRestart( kPEUPSDelayHaltCPU );
+@@ -518,10 +526,20 @@ processor_cpu_reinit(void* machine_param,
+     __unused bool wait_for_cpu_signal,
+     __assert_only bool is_final_system_sleep)
+ {
++#if defined(__arm64__)
++	int diag_cpu = current_processor()->cpu_id;
++	if (diag_cpu >= 0 && diag_cpu < 64) {
++		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 1u, release);
++	}
++#endif
++
+ 	/* Re-initialize the processor */
+ 	machine_cpu_reinit(machine_param);
+ 
+ #if defined(__arm64__)
++	if (diag_cpu >= 0 && diag_cpu < 64) {
++		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 2u, release);
++	}
+ 	/*
+ 	 * See the comments for wait_while_mp_kdp_trap in processor_up().
+ 	 *
+@@ -539,10 +557,22 @@ processor_cpu_reinit(void* machine_param,
+ 		ml_wait_for_cpu_signal_to_enable();
+ 	}
+ 
++	if (diag_cpu >= 0 && diag_cpu < 64) {
++		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 3u, release);
++	}
++
+ 	ml_set_interrupts_enabled(FALSE);
+ 
++	if (diag_cpu >= 0 && diag_cpu < 64) {
++		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 4u, release);
++	}
++
+ 	wait_while_mp_kdp_trap(true);
+ 
++	if (diag_cpu >= 0 && diag_cpu < 64) {
++		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 5u, release);
++	}
++
+ 	/*
+ 	 * At this point,
+ 	 * if a stackshot or panic is in progress, we either spin on mp_kdp_trap
+@@ -563,6 +593,10 @@ processor_cpu_reinit(void* machine_param,
+ 	 * it will be good enough.
+ 	 */
+ 	ml_cpu_up();
++
++	if (diag_cpu >= 0 && diag_cpu < 64) {
++		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 6u, release);
++	}
+ #endif
+ 
+ 	/*
+@@ -578,9 +612,21 @@ processor_cpu_reinit(void* machine_param,
+ 	processor->processor_instartup = false;
+ 	simple_unlock(&processor_start_state_lock);
+ 
++#if defined(__arm64__)
++	if (diag_cpu >= 0 && diag_cpu < 64) {
++		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 7u, release);
++	}
++#endif
++
+ 	splx(s);
+ 
+ 	thread_wakeup((event_t)&processor->processor_instartup);
++
++#if defined(__arm64__)
++	if (diag_cpu >= 0 && diag_cpu < 64) {
++		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 8u, release);
++	}
++#endif
+ }
+ 
+ kern_return_t
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index 3e35085..021e4a6 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -1060,10 +1060,20 @@ processor_wait_for_start(processor_t processor, processor_start_kind_t start_kin
+ 
+ 		wait_result_t wait_result = thread_block(THREAD_CONTINUE_NULL);
+ 		if (wait_result == THREAD_TIMED_OUT) {
++#if !SCHED_TEST_HARNESS && defined(__arm64__)
++			extern void hakios_format_cpu_boot_diag(int cpu_id, char *buf, size_t len);
++			char diag[160];
++			hakios_format_cpu_boot_diag(processor->cpu_id, diag, sizeof(diag));
++			panic("cpu %d failed to %s, waited %d seconds (%s)\n",
++			    processor->cpu_id,
++			    processor_start_panic_strings[start_kind],
++			    boot_timeout_extended, diag);
++#else
+ 			panic("cpu %d failed to %s, waited %d seconds\n",
+ 			    processor->cpu_id,
+ 			    processor_start_panic_strings[start_kind],
+ 			    boot_timeout_extended);
++#endif
+ 		}
+ 
+ 		s = splsched();
 diff --git a/osfmk/kern/recount.c b/osfmk/kern/recount.c
 index ea2e2c0..ad3aa4a 100644
 --- a/osfmk/kern/recount.c

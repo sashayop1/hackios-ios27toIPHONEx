@@ -79,12 +79,12 @@
 /arm-io/aop compat=iop,t8015 reg=[0x34800000,0x20000] irq=151
 /arm-io/pmgr compat=pmgr1,t8015 reg=[0x32000000,0x100000]
 walk[d0]: cpus ph=0x10
-walk[d1]: cpu0 ph=0x11 compat=apple,mistral impl=[0x208050000,0x10000] cpuid=0
-walk[d1]: cpu1 ph=0x12 compat=apple,mistral impl=[0x208150000,0x10000] cpuid=1
-walk[d1]: cpu2 ph=0x13 compat=apple,mistral impl=[0x208250000,0x10000] cpuid=2
-walk[d1]: cpu3 ph=0x14 compat=apple,mistral impl=[0x208350000,0x10000] cpuid=3
-walk[d1]: cpu4 ph=0x15 compat=apple,monsoon impl=[0x208450000,0x10000] cpuid=4
-walk[d1]: cpu5 ph=0x16 compat=apple,monsoon impl=[0x208550000,0x10000] cpuid=5
+walk[d1]: cpu0 ph=0x11 compat=apple,mistral reg=0x0 impl=[0x208050000,0x10000] cpuid=0 ctype=E st=running
+walk[d1]: cpu1 ph=0x12 compat=apple,mistral reg=0x1 impl=[0x208150000,0x10000] cpuid=1 ctype=E st=waiting
+walk[d1]: cpu2 ph=0x13 compat=apple,mistral reg=0x2 impl=[0x208250000,0x10000] cpuid=2 ctype=E st=waiting
+walk[d1]: cpu3 ph=0x14 compat=apple,mistral reg=0x3 impl=[0x208350000,0x10000] cpuid=3 ctype=E st=waiting
+walk[d1]: cpu4 ph=0x15 compat=apple,monsoon reg=0x4 impl=[0x208450000,0x10000] cpuid=4 ctype=P st=waiting
+walk[d1]: cpu5 ph=0x16 compat=apple,monsoon reg=0x5 impl=[0x208550000,0x10000] cpuid=5 ctype=P st=waiting
 walk[d1]: pmgr ph=0x20 compat=pmgr1,t8015 reg=[0x32000000,0x100000]
 walk[d1]: gpio ph=0x26 compat=gpio,t8015 reg=[0x33100000,0x1000]
 walk[d3]: smc-control ph=0x3e
@@ -94,7 +94,4 @@ walk[d3]: smc-charger ph=0x51
 walk[d3]: smc-ext-charger ph=0x52
 walk[d3]: smc-aop ph=0x54
 walk[d2]: display-pmu ph=0x70 compat=display-pmu,acorn reg=[0x9c40000002a,0x0]
-walk[d1]: smc-i2c1 ph=0x74 compat=i2c,t8015 reg=[0x36d08000,0x1000]
-walk[d1]: spmi ph=0x76 compat=spmi,gen0 reg=[0x35180700,0x100]
-walk[d2]: spmi-pmu ph=0x77 compat=pmu,d2422 reg=[0x30000000f,0x400000000]
-walk[d1]: cpu-debug-interface ph=0xcb
+walk[d1]: smc-i2c1 ph=0x74 compat=i2c,t8015 reg=[0x

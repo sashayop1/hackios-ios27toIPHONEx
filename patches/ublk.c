@@ -1186,6 +1186,10 @@ hakios_ublk_init(void)
 							    sizeof(dt_probe_buf) - dt_probe_len,
 							    " reg=[0x%llx,0x%llx]", (unsigned long long)r[0],
 							    ps >= 16 ? (unsigned long long)r[1] : 0ULL);
+						} else if (SecureDTGetProperty(child, "reg", &p, &ps) == kSuccess && p && ps >= 4) {
+							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
+							    sizeof(dt_probe_buf) - dt_probe_len,
+							    " reg=0x%x", *(const uint32_t *)p);
 						}
 						if (SecureDTGetProperty(child, "cpu-impl-reg", &p, &ps) == kSuccess && p && ps >= 8) {
 							const uint64_t *r = (const uint64_t *)p;
@@ -1198,6 +1202,16 @@ hakios_ublk_init(void)
 							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
 							    sizeof(dt_probe_buf) - dt_probe_len,
 							    " cpuid=%u", *(const uint32_t *)p);
+						}
+						if (SecureDTGetProperty(child, "cluster-type", &p, &ps) == kSuccess && p && ps >= 1) {
+							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
+							    sizeof(dt_probe_buf) - dt_probe_len,
+							    " ctype=%.*s", (int)(ps > 8 ? 8 : ps), (const char *)p);
+						}
+						if (SecureDTGetProperty(child, "state", &p, &ps) == kSuccess && p && ps >= 1) {
+							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
+							    sizeof(dt_probe_buf) - dt_probe_len,
+							    " st=%.*s", (int)(ps > 16 ? 16 : ps), (const char *)p);
 						}
 						dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
 						    sizeof(dt_probe_buf) - dt_probe_len, "\n");
