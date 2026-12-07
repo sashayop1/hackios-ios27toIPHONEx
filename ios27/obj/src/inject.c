@@ -55,6 +55,7 @@
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
 #include "coremotion_fix.h"
+#include "biometric_fix.h"
 #define CACHE_BASE 0x180000000UL                /* where the cache was built to be, before the slide */
 #define HAKIOS_GL "/hakios/lib/libhakios-gl.dylib"
 
@@ -3067,6 +3068,12 @@ warmup_off_the_main_thread(uintptr_t cache, size_t cache_length)
 	vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
 }
 
+static void
+bb_image_added(__unused const struct mach_header *header, __unused intptr_t image_slide)
+{
+	biometric_fix_try(slide, say);
+}
+
 __attribute__((constructor))
 static void
 hakios_init(void)
@@ -3108,6 +3115,11 @@ hakios_init(void)
 		size_t size = sizeof(arguments) - 1;
 
 		coremotion_orientation_fix(slide, say);
+		biometric_fix_try(slide, say);
+		{
+			extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_header *, intptr_t));
+			_dyld_register_func_for_add_image(bb_image_added);
+		}
 
 		/*
 		 * Boot-arg ca_vbl=1: CoreAnimation's frame clock from the display driver's refresh

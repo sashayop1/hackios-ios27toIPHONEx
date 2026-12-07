@@ -1382,7 +1382,7 @@ index 433e88a..1113b16 100644
  		if ((howto & RB_QUICK) == RB_QUICK) {
  			goto force_reboot;
 diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-index 65df7ce..fbab98c 100644
+index 65df7ce..13db6d6 100644
 --- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 +++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 @@ -449,21 +449,57 @@ dimPixel(uint32_t pixel, uint32_t dim)
@@ -1456,6 +1456,15 @@ index 65df7ce..fbab98c 100644
  		IOLog("MiniIOMobileFramebuffer: no usable boot framebuffer (%ux%u, depth %u)\n", vinfo.v_width, vinfo.v_height,
  		    vinfo.v_depth);
  		return false;
+@@ -949,7 +985,7 @@ IOMobileFramebuffer::start(IOService * provider)
+ 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
+ 	fDiff = gDiff != 0;
+ 	fDiffLeft = fDiffTop = ~0u;
+-	printf("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
++	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
+ 	    fPanelWidth, fPanelHeight, fRowBytes);
+ 	flipStart();
+ 	if (fFlipCount != 0) {
 @@ -960,7 +996,7 @@ IOMobileFramebuffer::start(IOService * provider)
  	if (gScan) {
  		scanCalibrate();
@@ -1465,6 +1474,33 @@ index 65df7ce..fbab98c 100644
  		vm_size_t backBufferSize = (vm_size_t) fPanelHeight * fRowBytes;
  		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
  		    kIODirectionInOut, backBufferSize, 64);
+@@ -2445,7 +2481,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 	fLastFrame = began;
+ 	report = fSwapsShown < 8;
+ 	if (report) {
+-		printf("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
++		IOLog("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
+ 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
+ 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
+ 	}
+@@ -2561,7 +2597,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
+ 		s = surfaces[layer];
+ 		if (report) {
+-			printf("MiniIOMobileFramebuffer: swap %u layer %u: surface %u%s (%ux%u '%c%c%c%c') "
++			IOLog("MiniIOMobileFramebuffer: swap %u layer %u: surface %u%s (%ux%u '%c%c%c%c') "
+ 			    "from %d,%d %dx%d to %d,%d %dx%d, layers set 0x%x\n", swapWord(swap, SWAP_ID), layer, sid,
+ 			    s ? "" : " MISSING", s ? s->info.width : 0, s ? s->info.height : 0,
+ 			    s ? (int) (s->info.pixelFormat >> 24 & 0xff) : '?', s ? (int) (s->info.pixelFormat >> 16 & 0xff) : '?',
+@@ -2666,7 +2702,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		    fScanTarget != 0 ? micros(fScanTarget) : 0, fScanLate, micros(fScanLead));
+ 	}
+ 	if (layers != fLayersShown) {
+-		printf("MiniIOMobileFramebuffer: swap #%u: surfaces in layers 0x%x now (0x%x before): %u %u %u %u\n", fSwapsShown, layers,
++		IOLog("MiniIOMobileFramebuffer: swap #%u: surfaces in layers 0x%x now (0x%x before): %u %u %u %u\n", fSwapsShown, layers,
+ 		    fLayersShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
+ 		    swapWord(swap, SWAP_SURFACE(3)));
+ 		fLayersShown = layers;
 @@ -2703,6 +2739,22 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
  			    surfaces[0]->sid, surfaces[0]->drawn);
@@ -1488,7 +1524,19 @@ index 65df7ce..fbab98c 100644
  		fStatSwapsLate = fStatStale = fStatStaleShown = 0;
  		/*
  		 * The last swap as it came, every five seconds rather than for the first eight: the
-@@ -3397,7 +3449,7 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
+@@ -3023,10 +3075,7 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
+ 
+ 		gFBCalls[selector]++;
+ 		proc_selfname(procname, sizeof(procname));
+-		/* printf and not IOLog: both reach the kernel's log, which the loader brings back from the
+-		 * phone, and only printf reaches a serial console -- QEMU's, where these lines are how one
+-		 * sees whether the window server swaps at all */
+-		printf("MiniIOMobileFramebuffer: %s[%d] selector %u (scalars %u in [0x%llx 0x%llx 0x%llx 0x%llx], %u out; "
++		IOLog("MiniIOMobileFramebuffer: %s[%d] selector %u (scalars %u in [0x%llx 0x%llx 0x%llx 0x%llx], %u out; "
+ 		    "structure %u in, %u out)\n", procname, proc_selfpid(), selector, args->scalarInputCount,
+ 		    args->scalarInputCount > 0 ? in[0] : 0, args->scalarInputCount > 1 ? in[1] : 0,
+ 		    args->scalarInputCount > 2 ? in[2] : 0, args->scalarInputCount > 3 ? in[3] : 0, args->scalarOutputCount,
+@@ -3397,7 +3446,7 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
  	uint32_t columns = width < vinfo.v_width ? width : (uint32_t) vinfo.v_width;
  	uint32_t rows = height < vinfo.v_height ? height : (uint32_t) vinfo.v_height;
  
@@ -1497,7 +1545,7 @@ index 65df7ce..fbab98c 100644
  		return;
  	}
  	if (!graphics) {
-@@ -3407,8 +3459,8 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
+@@ -3407,8 +3456,8 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
  		PE_initialize_console(NULL, kPEReleaseScreen);
  	}
  	for (uint32_t y = 0; y < rows; y++) {
@@ -1508,7 +1556,7 @@ index 65df7ce..fbab98c 100644
  	}
  }
  
-@@ -3416,7 +3468,7 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
+@@ -3416,7 +3465,7 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
  extern "C" void
  MiniIOMobileFramebufferPanel(uint32_t * width, uint32_t * height)
  {
@@ -1612,7 +1660,7 @@ index eadffaf..ee9479c 100644
  
  cpu_data_t *
 diff --git a/osfmk/arm/machine_routines_apple.c b/osfmk/arm/machine_routines_apple.c
-index 144dab5..92f501e 100644
+index 144dab5..2cceb29 100644
 --- a/osfmk/arm/machine_routines_apple.c
 +++ b/osfmk/arm/machine_routines_apple.c
 @@ -73,9 +73,59 @@ configure_misc_apple_boot_args(void)
@@ -1638,9 +1686,9 @@ index 144dab5..92f501e 100644
 +		v |= (2ULL << 24) | (2ULL << 30);
 +		__asm__ volatile ("msr S3_5_C15_C5_0, %0\nisb" :: "r" (v));
 +
-+		/* ACC_CFG: disable deep sleep, enable BP retention across ACC sleep */
++		/* ACC_CFG: match m1n1 SLEEP_GLOBAL, enable BP retention across ACC sleep */
 +		__asm__ volatile ("mrs %0, S3_5_C15_C4_0" : "=r" (v));
-+		v &= ~((1ULL << 24) | (3ULL << 2));
++		v &= ~(3ULL << 2);
 +		v |= (3ULL << 2);
 +		__asm__ volatile ("msr S3_5_C15_C4_0, %0\nisb" :: "r" (v));
 +
@@ -1723,10 +1771,10 @@ index f712213..d64e9df 100644
  	}
  	if (kind < EMU_KINDS) {
 diff --git a/osfmk/arm64/gic_v3_irq.c b/osfmk/arm64/gic_v3_irq.c
-index dc28d9b..17b9131 100644
+index dc28d9b..9130fa6 100644
 --- a/osfmk/arm64/gic_v3_irq.c
 +++ b/osfmk/arm64/gic_v3_irq.c
-@@ -83,6 +83,43 @@
+@@ -83,6 +83,44 @@
  #define GIC_SPI_MOST            48          /* attached at a time */
  #define GIC_PRIORITY_DEFAULT    0xa0
  
@@ -1764,13 +1812,14 @@ index dc28d9b..17b9131 100644
 +
 +extern uint32_t    hakios_cpu_reinit_stage[64];
 +extern uint32_t    hakios_fiq_count[64];
++extern uint32_t    hakios_fiq_timer_count[64];
 +
 +void hakios_format_cpu_boot_diag(int cpu_id, char *buf, size_t len);
 +
  static vm_offset_t gicd_base, gicr_base;
  #define GICD_TYPER              0x0004  /* [4:0] ITLinesNumber: SPIs up to 32 * (N + 1) - 1 */
  #define GICD_TYPER_ESPI         (1u << 8)   /* extended SPIs, up to 32 * (ESPI_range [31:27] + 1) + 4095 */
-@@ -149,6 +186,54 @@ gic_write32(vm_offset_t addr, uint32_t value)
+@@ -149,6 +187,54 @@ gic_write32(vm_offset_t addr, uint32_t value)
  	*(volatile uint32_t *)addr = value;
  }
  
@@ -1825,7 +1874,7 @@ index dc28d9b..17b9131 100644
  static void
  gic_mask(uint32_t intid)
  {
-@@ -183,16 +268,48 @@ gic_send_sgi(uint32_t phys_id, uint32_t sgi)
+@@ -183,16 +269,48 @@ gic_send_sgi(uint32_t phys_id, uint32_t sgi)
  	__builtin_arm_isb(ISB_SY);
  }
  
@@ -1874,7 +1923,7 @@ index dc28d9b..17b9131 100644
  	gic_send_sgi(phys_id, GIC_SGI_STOP);
  }
  
-@@ -232,6 +349,10 @@ gic_distributor_settle(void)
+@@ -232,6 +350,10 @@ gic_distributor_settle(void)
  void
  gic_v3_spi_mask(uint32_t intid)
  {
@@ -1885,7 +1934,7 @@ index dc28d9b..17b9131 100644
  	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
  		gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
  		gic_distributor_settle();
-@@ -241,6 +362,10 @@ gic_v3_spi_mask(uint32_t intid)
+@@ -241,6 +363,10 @@ gic_v3_spi_mask(uint32_t intid)
  void
  gic_v3_spi_unmask(uint32_t intid)
  {
@@ -1896,7 +1945,7 @@ index dc28d9b..17b9131 100644
  	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
  		gic_write32(gicd_base + GICD_ISENABLER(intid / 32), 1u << (intid % 32));
  	}
-@@ -259,7 +384,12 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
+@@ -259,7 +385,12 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
  	struct gic_spi *slot = NULL;
  	uint32_t config;
  
@@ -1910,7 +1959,7 @@ index dc28d9b..17b9131 100644
  	    handler == NULL) {
  		return KERN_INVALID_ARGUMENT;   /* (past the distributor's lines: never raised, and its registers ignore writes) */
  	}
-@@ -282,6 +412,16 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
+@@ -282,6 +413,16 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
  	slot->count = 0;
  	os_atomic_store(&slot->intid, intid, release);
  
@@ -1927,7 +1976,7 @@ index dc28d9b..17b9131 100644
  	/*
  	 * (the group, its mode and the trigger are bits in words that 32, or 16, interrupts share: read, changed and written
  	 * back under the lock, so that two drivers attaching at once on two processors do not undo each other's)
-@@ -332,6 +472,55 @@ gic_v3_spi_count(uint32_t intid)
+@@ -332,6 +473,55 @@ gic_v3_spi_count(uint32_t intid)
  	return 0;
  }
  
@@ -1983,7 +2032,7 @@ index dc28d9b..17b9131 100644
  static void
  gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub, __unused int source)
  {
-@@ -386,6 +575,15 @@ gic_v3_irq_quiesce(void)
+@@ -386,6 +576,15 @@ gic_v3_irq_quiesce(void)
  {
  	int cpu;
  
@@ -1999,7 +2048,7 @@ index dc28d9b..17b9131 100644
  	if (gicd_base == 0) {
  		return;         /* as early as this there is no interrupt, nor a cpu number to ask for */
  	}
-@@ -423,6 +621,10 @@ gic_v3_irq_cpu_shutdown(void)
+@@ -423,6 +622,10 @@ gic_v3_irq_cpu_shutdown(void)
  	vm_offset_t gicr;
  	int cpu;
  
@@ -2010,7 +2059,7 @@ index dc28d9b..17b9131 100644
  	if (gicd_base == 0) {
  		return;
  	}
-@@ -509,6 +711,91 @@ gic_find_redistributor(void)
+@@ -509,6 +712,92 @@ gic_find_redistributor(void)
  	panic("gic: no redistributor for MPIDR 0x%llx", mpidr);
  }
  
@@ -2086,6 +2135,7 @@ index dc28d9b..17b9131 100644
 +{
 +	uint32_t st = (cpu_id >= 0 && cpu_id < 64) ? hakios_cpu_reinit_stage[cpu_id] : 0;
 +	uint32_t fiq = (cpu_id >= 0 && cpu_id < 64) ? hakios_fiq_count[cpu_id] : 0;
++	uint32_t tmr = (cpu_id >= 0 && cpu_id < 64) ? hakios_fiq_timer_count[cpu_id] : 0;
 +	uint32_t who = (cpu_id >= 0 && cpu_id < MAX_CPUS && aic_whoami_valid[cpu_id]) ?
 +	    aic_whoami_by_cpu[cpu_id] : 0xffu;
 +	uint32_t ev = (cpu_id >= 0 && cpu_id < MAX_CPUS) ? aic_cpu_last_ev[cpu_id] : 0;
@@ -2095,14 +2145,14 @@ index dc28d9b..17b9131 100644
 +	uint32_t sig = cdp ? (uint32_t)cdp->cpu_signal : 0;
 +	uint32_t flg = cdp ? (uint32_t)cdp->cpu_flags : 0;
 +
-+	snprintf(buf, len, "st=%u who=%u ev=0x%x irq=%u ipi=%u fiq=%u sig=0x%x flg=0x%x",
-+	    st, who, ev, irqs, ipis, fiq, sig, flg);
++	snprintf(buf, len, "st=%u who=%u ev=0x%x irq=%u ipi=%u fiq=%u tmr=%u sig=0x%x flg=0x%x",
++	    st, who, ev, irqs, ipis, fiq, tmr, sig, flg);
 +}
 +
  /* Per-CPU bring-up: every processor calls this for itself, the boot processor first. */
  void
  gic_v3_irq_cpu_init(void)
-@@ -517,6 +804,11 @@ gic_v3_irq_cpu_init(void)
+@@ -517,6 +806,11 @@ gic_v3_irq_cpu_init(void)
  	vm_offset_t gicr;
  	uint32_t mine = 1u << GIC_INTID_VTIMER;
  
@@ -2114,7 +2164,7 @@ index dc28d9b..17b9131 100644
  	/*
  	 * (the device tree's node is read once, by the boot processor; the rest is done every time a
  	 * processor comes up, also one that the firmware switched off (gic_v3_irq_cpu_shutdown()) and
-@@ -530,6 +822,13 @@ gic_v3_irq_cpu_init(void)
+@@ -530,6 +824,13 @@ gic_v3_irq_cpu_init(void)
  		if (SecureDTLookupEntry(NULL, "/arm-io/gic", &entry) != kSuccess ||
  		    SecureDTGetProperty(entry, "reg", &prop, &prop_size) != kSuccess ||
  		    prop_size < 4 * sizeof(uint64_t)) {
@@ -2129,7 +2179,7 @@ index dc28d9b..17b9131 100644
  		}
  		uint64_t const *reg = prop;
 diff --git a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
-index 3e45a22..40025f9 100644
+index 3e45a22..a3200e0 100644
 --- a/osfmk/arm64/loader_return.c
 +++ b/osfmk/arm64/loader_return.c
 @@ -88,9 +88,9 @@ char     loader_log[LOADER_LOG_SIZE] __attribute__((aligned(64)));
@@ -2149,7 +2199,7 @@ index 3e45a22..40025f9 100644
  	__builtin_arm_wsr64("DAIF", daif);
  }
  
-+#define UBLK_LOG_RING 16384u
++#define UBLK_LOG_RING 65536u
 +static char ublk_log_ring[UBLK_LOG_RING];
 +static uint32_t ublk_log_w;
 +static uint32_t ublk_log_r;
@@ -2379,7 +2429,7 @@ index 2616bbc..bf14e60 100644
  #if defined(APPLE_ARM64_ARCH_FAMILY)
  	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
 diff --git a/osfmk/arm64/psci_smp.c b/osfmk/arm64/psci_smp.c
-index f1eae0f..82625a5 100644
+index f1eae0f..c5d7204 100644
 --- a/osfmk/arm64/psci_smp.c
 +++ b/osfmk/arm64/psci_smp.c
 @@ -87,6 +87,78 @@ uint32_t psci_smp_hvc;
@@ -2498,7 +2548,7 @@ index f1eae0f..82625a5 100644
  	printf("psci: SYSTEM_RESET was refused: %s\n", psci_error(status));
  }
  
-@@ -150,17 +235,483 @@ psci_error(int64_t status)
+@@ -150,17 +235,498 @@ psci_error(int64_t status)
  	return (status <= 0 && status > -(int64_t)(sizeof(names) / sizeof(names[0]))) ? names[-status] : "?";
  }
  
@@ -2742,25 +2792,40 @@ index f1eae0f..82625a5 100644
 +static void
 +apple_a11_cpufreq_init(DTEntry pmgr_entry)
 +{
-+	static const struct {
++	struct {
 +		const char *name;
++		const char *arg;
 +		uint64_t pa;
 +		uint32_t apsc_ps;
 +		uint32_t def_ps;
++		uint32_t max_ps;
 +		uint32_t volt_off;
 +	} clusters[2] = {
-+		{ "ECPU", 0x208e00000ULL, 2u, 6u, 0xa0000u },
-+		{ "PCPU", 0x208e80000ULL, 2u, 7u, 0u },
++		{ "ECPU", "a11_ecpu_ps", 0x208e00000ULL, 2u, 4u, 6u, 0xa0000u },
++		{ "PCPU", "a11_pcpu_ps", 0x208e80000ULL, 2u, 4u, 7u, 0u },
 +	};
++	uint32_t cpufreq_on = 1u;
 +	uint32_t has_apsc = apple_pmgr_get_feature(pmgr_entry, "cpu-apsc");
 +	uint32_t has_relock = apple_pmgr_get_feature(pmgr_entry, "cpu-fixed-freq-pll-relock");
 +	char line[160];
++
++	(void)PE_parse_boot_argn("a11_cpufreq", &cpufreq_on, sizeof(cpufreq_on));
++	if (cpufreq_on == 0) {
++		loader_log_line("hakios: a11 cpufreq: disabled by a11_cpufreq=0\n");
++		return;
++	}
 +
 +	(void)apple_pmgr_enable_name_exact("SPMI");
 +	snprintf(line, sizeof(line), "hakios: a11 cpufreq: apsc=%u relock=%u\n", has_apsc, has_relock);
 +	loader_log_line(line);
 +
 +	for (int i = 0; i < 2; i++) {
++		uint32_t target_ps = clusters[i].def_ps;
++		if (PE_parse_boot_argn(clusters[i].arg, &target_ps, sizeof(target_ps))) {
++			if (target_ps > clusters[i].max_ps) {
++				target_ps = clusters[i].max_ps;
++			}
++		}
 +		vm_offset_t cva = ml_io_map((vm_offset_t)clusters[i].pa, 0x30000u);
 +		if (cva == 0) {
 +			continue;
@@ -2805,7 +2870,7 @@ index f1eae0f..82625a5 100644
 +			__builtin_arm_dsb(DSB_SY);
 +		}
 +
-+		(void)apple_a11_set_pstate(cva, clusters[i].name, clusters[i].def_ps);
++		(void)apple_a11_set_pstate(cva, clusters[i].name, target_ps);
 +		uint64_t after = *psreg;
 +		snprintf(line, sizeof(line), "hakios: a11 cpufreq %s: 0x%llx -> 0x%llx\n",
 +		    clusters[i].name, before, after);
@@ -2983,7 +3048,7 @@ index f1eae0f..82625a5 100644
  	}
  	{
  		extern void loader_log_line(const char *line);
-@@ -201,7 +752,7 @@ psci_smp_cpu_running(void)
+@@ -201,7 +767,7 @@ psci_smp_cpu_running(void)
  static void
  psci_smp_clean_segment(const char *name)
  {
@@ -2992,7 +3057,7 @@ index f1eae0f..82625a5 100644
  	vm_offset_t start = (vm_offset_t)getsegdatafromheader(&_mh_execute_header, name, &size);
  
  	if (start != 0 && size != 0) {
-@@ -209,6 +760,33 @@ psci_smp_clean_segment(const char *name)
+@@ -209,6 +775,33 @@ psci_smp_clean_segment(const char *name)
  	}
  }
  
@@ -3026,7 +3091,7 @@ index f1eae0f..82625a5 100644
  /*
   * Start a registered processor: the platform's half of cpu_start(). Waits until the core has
   * joined the scheduler, and says what became of it if it has not: on a phone the log is all
-@@ -218,9 +796,8 @@ kern_return_t
+@@ -218,9 +811,8 @@ kern_return_t
  psci_smp_start_cpu(int cpu)
  {
  	cpu_data_t *cdp = cpu_datap(cpu);
@@ -3037,7 +3102,7 @@ index f1eae0f..82625a5 100644
  	int64_t status;
  	bool faulted = false;
  	static bool psci_smp_init_done;
-@@ -239,6 +816,8 @@ psci_smp_start_cpu(int cpu)
+@@ -239,6 +831,8 @@ psci_smp_start_cpu(int cpu)
  	 * Clean, not flush: the processors that are running keep using all of it.
  	 */
  	psci_smp_start_fault.valid = 0;
@@ -3046,7 +3111,7 @@ index f1eae0f..82625a5 100644
  	psci_smp_clean_segment("__TEXT");
  	psci_smp_clean_segment("__DATA_CONST");
  	psci_smp_clean_segment("__TEXT_EXEC");
-@@ -259,58 +838,112 @@ psci_smp_start_cpu(int cpu)
+@@ -259,58 +853,112 @@ psci_smp_start_cpu(int cpu)
  	 * not told to stop.
  	 */
  	os_atomic_or(&psci_smp_started, 1u << cpu, release);
@@ -3197,7 +3262,7 @@ index f1eae0f..82625a5 100644
  	}
  	return KERN_FAILURE;
  }
-@@ -332,7 +965,15 @@ psci_smp_switch_off(bool system_ends)
+@@ -332,7 +980,15 @@ psci_smp_switch_off(bool system_ends)
  	os_atomic_store(&psci_smp_cpu_stage[cpu_number()], PSCI_SMP_CPU_OFF, release);
  	__builtin_arm_dsb(DSB_SY);
  
@@ -3214,7 +3279,7 @@ index f1eae0f..82625a5 100644
  	for (;;) {
  		__builtin_arm_wfi();    /* the firmware refused: stay out of the way all the same */
  	}
-@@ -441,6 +1082,9 @@ psci_smp_stop_others(void)
+@@ -441,6 +1097,9 @@ psci_smp_stop_others(void)
  		}
  		while (now < deadline) {
  			if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) == PSCI_SMP_CPU_OFF) {
@@ -3224,7 +3289,7 @@ index f1eae0f..82625a5 100644
  				/* it has said it is going; the firmware knows when it has gone (if it can tell at all) */
  				int64_t state = psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0);
  
-@@ -451,7 +1095,7 @@ psci_smp_stop_others(void)
+@@ -451,7 +1110,7 @@ psci_smp_stop_others(void)
  			now = mach_absolute_time();
  		}
  		if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) != PSCI_SMP_CPU_OFF &&
@@ -3233,7 +3298,7 @@ index f1eae0f..82625a5 100644
  			psci_smp_note(" did not stop: it is left running\n", cpu);
  		}
  	}
-@@ -575,9 +1219,13 @@ psci_smp_sleep_boot_cpu(void)
+@@ -575,9 +1234,13 @@ psci_smp_sleep_boot_cpu(void)
  		while (other->cpu_sleep_token != ARM_CPU_ON_SLEEP_PATH && psci_sleep_counter() < until) {
  			;
  		}
@@ -3251,7 +3316,7 @@ index f1eae0f..82625a5 100644
  			others_on++;
  		}
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 09a8cba..3bb2397 100644
+index 09a8cba..8a1a5b0 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
 @@ -551,8 +551,17 @@ __dead2 __unused
@@ -3274,11 +3339,12 @@ index 09a8cba..3bb2397 100644
  }
  
  #if CONFIG_KERNEL_INTEGRITY
-@@ -3058,9 +3067,15 @@ sleh_irq(arm_saved_state_t *state)
+@@ -3058,9 +3067,16 @@ sleh_irq(arm_saved_state_t *state)
  #endif
  }
  
 +uint32_t hakios_fiq_count[64];
++uint32_t hakios_fiq_timer_count[64];
 +
  void
  sleh_fiq(arm_saved_state_t *state)
@@ -3290,6 +3356,16 @@ index 09a8cba..3bb2397 100644
  	unsigned int type   = DBG_INTR_TYPE_UNKNOWN;
  #if MACH_ASSERT
  	int preemption_level = sleh_get_preemption_level();
+@@ -3135,6 +3151,9 @@ sleh_fiq(arm_saved_state_t *state)
+ 		cpu_data_t *cdp = getCpuDatap();
+ 
+ 		cdp->cpu_decrementer = -1; /* Large */
++		if (fiq_cpu >= 0 && fiq_cpu < 64) {
++			hakios_fiq_timer_count[fiq_cpu]++;
++		}
+ 
+ 		/*
+ 		 * ARM64_TODO: whether we're coming from userland is ignored right now.
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 index 266eef4..895827a 100644
 --- a/osfmk/arm64/start.s
@@ -3530,6 +3606,210 @@ index 22be6f2..def73ec 100644
  	}
  }
  
+diff --git a/osfmk/arm64/user_exception_trace.c b/osfmk/arm64/user_exception_trace.c
+index 68cd09e..e6eec4c 100644
+--- a/osfmk/arm64/user_exception_trace.c
++++ b/osfmk/arm64/user_exception_trace.c
+@@ -15,6 +15,7 @@
+ #include <kern/debug.h>
+ #include <kern/locks.h>
+ #include <kern/misc_protos.h>
++#include <kern/processor.h>
+ #include <kern/startup.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
+@@ -236,6 +237,8 @@ static thread_call_t ustacks_call;
+ 
+ extern void bsd_getthreadname(void *uth, char *buffer);
+ extern void loader_log_line(const char *line);
++extern void hakios_format_cpu_boot_diag(int cpu_id, char *buf, size_t len);
++extern int ml_get_max_cpu_number(void);
+ 
+ static void
+ ustacks_say(const char *line)
+@@ -250,7 +253,7 @@ static void
+ ustacks_task(task_t task, struct proc *proc)
+ {
+ 	static struct {
+-		uint64_t tid, pc, lr, fp;
++		uint64_t tid, pc, lr, fp, wait_event;
+ 		int state;
+ 		char name[64];          /* (bsd_getthreadname() copies MAXTHREADNAMESIZE, 64) */
+ 	} snap[USTACKS_MAX_THREADS];
+@@ -263,6 +266,44 @@ ustacks_task(task_t task, struct proc *proc)
+ 	uint32_t slide = 0;
+ 	unsigned count = 0;
+ 
++	if (proc != NULL && proc_pid(proc) == 0) {
++		static struct {
++			uint64_t tid, wait_event, cont;
++			int state, pri, cpu;
++		} ksnap[USTACKS_MAX_THREADS];
++
++		task_lock(task);
++		queue_iterate(&task->threads, thread, thread_t, task_threads) {
++			if (count == USTACKS_MAX_THREADS || count >= ustacks_threads) {
++				break;
++			}
++			if ((thread->state & TH_IDLE) && !(thread->state & TH_RUN)) {
++				continue;
++			}
++			if (count < 24 || (thread->state & TH_RUN)) {
++				ksnap[count].tid = thread_tid(thread);
++				ksnap[count].state = thread->state;
++				ksnap[count].wait_event = (uint64_t)thread->wait_event;
++				ksnap[count].cont = (uint64_t)(uintptr_t)thread->continuation;
++				ksnap[count].pri = thread->sched_pri;
++				ksnap[count].cpu = thread->last_processor ? thread->last_processor->cpu_id : -1;
++				count++;
++			}
++		}
++		task_unlock(task);
++
++		snprintf(line, sizeof(line), "ustacks: kernel_task[0] %u active/non-idle threads\n", count);
++		ustacks_say(line);
++		for (unsigned i = 0; i < count; i++) {
++			snprintf(line, sizeof(line),
++			    "ustacks:  kthread 0x%llx st=0x%x pri=%d cpu=%d w=0x%llx cont=0x%llx\n",
++			    (unsigned long long)ksnap[i].tid, ksnap[i].state, ksnap[i].pri, ksnap[i].cpu,
++			    (unsigned long long)ksnap[i].wait_event, (unsigned long long)ksnap[i].cont);
++			ustacks_say(line);
++		}
++		return;
++	}
++
+ 	task_lock(task);
+ 	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+ 		const arm_saved_state_t *state = get_user_regs(thread);
+@@ -281,6 +322,7 @@ ustacks_task(task_t task, struct proc *proc)
+ 		}
+ 		snap[count].tid = thread_tid(thread);
+ 		snap[count].state = thread->state;
++		snap[count].wait_event = (uint64_t)thread->wait_event;
+ 		snap[count].pc = get_saved_state_pc(state);
+ 		snap[count].lr = get_saved_state_lr(state);
+ 		snap[count].fp = get_saved_state_fp(state);
+@@ -315,8 +357,10 @@ ustacks_task(task_t task, struct proc *proc)
+ 		uint64_t frame[2], fp = snap[i].fp;
+ 
+ 		/* (a thread that runs shows where it last came into the kernel, not where it is) */
+-		at = snprintf(line, sizeof(line), "ustacks:  thread 0x%llx%s%s%s%s: 0x%llx 0x%llx", (unsigned long long)snap[i].tid,
++		at = snprintf(line, sizeof(line), "ustacks:  thread 0x%llx%s%s%s st=0x%x w=0x%llx%s: 0x%llx 0x%llx",
++		    (unsigned long long)snap[i].tid,
+ 		    snap[i].name[0] ? " \"" : "", snap[i].name, snap[i].name[0] ? "\"" : "",
++		    snap[i].state, (unsigned long long)snap[i].wait_event,
+ 		    (snap[i].state & TH_RUN) ? " (running)" : "", (unsigned long long)snap[i].pc, (unsigned long long)snap[i].lr);
+ 		for (int depth = 0; depth < USTACKS_MAX_FRAMES && plausible_user_address(fp) && (fp & 7) == 0; depth++) {
+ 			if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
+@@ -394,28 +438,34 @@ ustacks_top(void)
+ 		busy += now[i].used;
+ 	}
+ 	absolutetime_to_nanoseconds(elapsed, &elapsed_ns);
+-	printf("top: in the last %llu ms the processor was busy %llu%% of the time\n", elapsed_ns / NSEC_PER_MSEC,
+-	    elapsed ? busy * 100 / elapsed : 0);
+-	for (unsigned i = 0; i < count; i++) {
+-		before[i].pid = now[i].pid;
+-		before[i].total = now[i].total;
+-	}
+-	before_count = count;
+-	before_when = when;
+-	for (unsigned line = 0; line < USTACKS_TOP_LINES && count != 0 && elapsed != 0; line++) {
+-		unsigned most = 0;
+-
+-		for (unsigned i = 1; i < count; i++) {
+-			if (now[i].used > now[most].used) {
+-				most = i;
+-			}
++	{
++		char tline[192];
++
++		snprintf(tline, sizeof(tline), "top: in the last %llu ms the processor was busy %llu%% of the time\n",
++		    elapsed_ns / NSEC_PER_MSEC, elapsed ? busy * 100 / elapsed : 0);
++		ustacks_say(tline);
++		for (unsigned i = 0; i < count; i++) {
++			before[i].pid = now[i].pid;
++			before[i].total = now[i].total;
+ 		}
+-		if (now[most].used * 1000 / elapsed == 0) {
+-			break;
++		before_count = count;
++		before_when = when;
++		for (unsigned line = 0; line < USTACKS_TOP_LINES && count != 0 && elapsed != 0; line++) {
++			unsigned most = 0;
++
++			for (unsigned i = 1; i < count; i++) {
++				if (now[i].used > now[most].used) {
++					most = i;
++				}
++			}
++			if (now[most].used * 1000 / elapsed == 0) {
++				break;
++			}
++			snprintf(tline, sizeof(tline), "top:  %3llu.%llu%%  %s[%d]\n", now[most].used * 100 / elapsed,
++			    now[most].used * 1000 / elapsed % 10, now[most].name, now[most].pid);
++			ustacks_say(tline);
++			now[most].used = 0;
+ 		}
+-		printf("top:  %3llu.%llu%%  %s[%d]\n", now[most].used * 100 / elapsed, now[most].used * 1000 / elapsed % 10,
+-		    now[most].name, now[most].pid);
+-		now[most].used = 0;
+ 	}
+ }
+ 
+@@ -425,23 +475,50 @@ ustacks_fire(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ 	static task_t found[8];
+ 	unsigned count = 0;
+ 	task_t task;
++	bool ui_mode = (strcmp(ustacks_name, "ui") == 0);
+ 
+ 	if (strcmp(ustacks_name, "top") == 0) {
+ 		ustacks_top();
+ 		goto again;
+ 	}
++	if (ui_mode) {
++		int max_cpu = ml_get_max_cpu_number();
++		for (int c = 0; c <= max_cpu; c++) {
++			char diag[160], cline[200];
++			hakios_format_cpu_boot_diag(c, diag, sizeof(diag));
++			snprintf(cline, sizeof(cline), "ustacks: cpu %d %s\n", c, diag);
++			ustacks_say(cline);
++		}
++		ustacks_top();
++	}
+ 	lck_mtx_lock(&tasks_threads_lock);
+ 	queue_iterate(&tasks, task, task_t, tasks) {
+ 		struct proc *proc = get_bsdtask_info(task);
+-
+-		if (count < 8 && proc != NULL && strncmp(proc_name_address(proc), ustacks_name, sizeof(ustacks_name)) == 0) {
++		const char *pname = proc ? proc_name_address(proc) : NULL;
++		bool match = false;
++
++		if (pname != NULL) {
++			if (ui_mode) {
++				match = (strcmp(pname, "kernel_task") == 0 ||
++				    strcmp(pname, "launchd.darwin") == 0 ||
++				    strcmp(pname, "audiomxd") == 0 ||
++				    strcmp(pname, "SpringBoard") == 0 ||
++				    strcmp(pname, "backboardd") == 0 ||
++				    strcmp(pname, "lsd") == 0);
++			} else {
++				match = (strncmp(pname, ustacks_name, sizeof(ustacks_name)) == 0);
++			}
++		}
++		if (count < 8 && match) {
+ 			task_reference(task);
+ 			found[count++] = task;
+ 		}
+ 	}
+ 	lck_mtx_unlock(&tasks_threads_lock);
+ 	if (count == 0) {
+-		printf("ustacks: no process called %s\n", ustacks_name);
++		char mline[96];
++		snprintf(mline, sizeof(mline), "ustacks: no process called %s\n", ustacks_name);
++		ustacks_say(mline);
+ 	}
+ 	for (unsigned i = 0; i < count; i++) {
+ 		struct proc *proc = get_bsdtask_info(found[i]);
 diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
 index a555ffa..a26e9b6 100644
 --- a/osfmk/kern/ipc_tt.c
@@ -3698,6 +3978,94 @@ index ea2e2c0..ad3aa4a 100644
  	assertf(_recount_cpu_kind_count <= RECOUNT_CPU_KIND_COUNT,
  	    "detected number of CPU kinds (%u) greater-than expected (%u), from bits 0x%x",
  	    _recount_cpu_kind_count, RECOUNT_CPU_KIND_COUNT, cpu_kind_bits);
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 768efa7..bff2593 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1401,7 +1401,19 @@ sched_clutch_bucket_group_init(
+ 
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
+-	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
++	pset_id_t pref_pset_id = sched_boot_pset->pset_id;
++#if __AMP__
++	if (bucket != TH_BUCKET_SHARE_BG) {
++		pset_node_t p_node = pset_node_for_pset_type(PSET_AMP_P);
++		if (p_node != PSET_NODE_NULL && !pset_node_is_empty(p_node)) {
++			int p_id = bitmap_first(&p_node->pset_map, MAX_PSETS);
++			if (p_id >= 0 && p_id < MAX_PSETS) {
++				pref_pset_id = (pset_id_t)p_id;
++			}
++		}
++	}
++#endif /* __AMP__ */
++	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, pref_pset_id, relaxed);
+ 	/*
+ 	 * All thread groups should be initialized to be interactive; this allows the newly launched
+ 	 * thread groups to fairly compete with already running thread groups.
+@@ -6360,7 +6372,7 @@ sched_edge_cpu_init_completed(void)
+ 	/* P -> E */
+ 	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = weighted_spill;
+ 	/* E -> P */
+-	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = no_spill;
++	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = weighted_spill;
+ #if HAS_MCORE
+ 	/* M -> M */
+ 	edge_config_defaults[PSET_AMP_M][PSET_AMP_M] = free_spill;
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 0c30c31..ae855b2 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -7590,6 +7590,10 @@ sched_cpu_init_completed(void)
+ 	if (SCHED(cpu_init_completed) != NULL) {
+ 		SCHED(cpu_init_completed)();
+ 	}
++#if CONFIG_SCHED_EDGE && __AMP__
++	extern void thread_group_set_default_amp_preferred_pset(void);
++	thread_group_set_default_amp_preferred_pset();
++#endif /* CONFIG_SCHED_EDGE && __AMP__ */
+ 
+ 	SCHED(rt_init_completed)();
+ 
+diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
+index 5ff055f..3278b27 100644
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -254,6 +254,34 @@ thread_group_resync(boolean_t create)
+ 	thread_group_flags_update_unlock();
+ }
+ 
++#if CONFIG_SCHED_EDGE && __AMP__
++void thread_group_set_default_amp_preferred_pset(void);
++
++void
++thread_group_set_default_amp_preferred_pset(void)
++{
++	pset_node_t p_node = pset_node_for_pset_type(PSET_AMP_P);
++	if (p_node == PSET_NODE_NULL || pset_node_is_empty(p_node)) {
++		return;
++	}
++	int p_id = bitmap_first(&p_node->pset_map, MAX_PSETS);
++	if (p_id < 0 || p_id >= MAX_PSETS) {
++		return;
++	}
++	struct thread_group *tg;
++	lck_mtx_lock(&tg_lock);
++	qe_foreach_element(tg, &tg_queue, tg_queue_chain) {
++		for (sched_bucket_t b = TH_BUCKET_FIXPRI; b < TH_BUCKET_SCHED_MAX; b++) {
++			if (b != TH_BUCKET_SHARE_BG) {
++				os_atomic_store(&tg->tg_sched_clutch.sc_clutch_groups[b].scbg_preferred_pset,
++				    (pset_id_t)p_id, relaxed);
++			}
++		}
++	}
++	lck_mtx_unlock(&tg_lock);
++}
++#endif /* CONFIG_SCHED_EDGE && __AMP__ */
++
+ /*
+  * Create new thread group and add new reference to it.
+  */
 diff --git a/osfmk/kern/thread_test_context.h b/osfmk/kern/thread_test_context.h
 index 900d7d0..3fcc15e 100644
 --- a/osfmk/kern/thread_test_context.h

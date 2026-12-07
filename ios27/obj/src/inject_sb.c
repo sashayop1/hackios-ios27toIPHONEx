@@ -131,6 +131,7 @@ watch_main_loop(void)
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
 #include "coremotion_fix.h"
+#include "biometric_fix.h"
 #define CACHE_BASE 0x180000000UL                /* where the cache was built to be, before the slide */
 
 static uintptr_t slide;
@@ -734,6 +735,7 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 {
 	static bool tried;      /* (once: an address that did not match the first time will not match on a later image) */
 
+	biometric_fix_try(slide, say);
 	if (tried || objc_getClass("SiriPresentationViewController") == NULL) {
 		return;
 	}
@@ -1862,6 +1864,7 @@ hakios_springboard_init(void)
 	setvbuf(stdout, NULL, _IONBF, 0);
 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 	coremotion_orientation_fix(slide, say);
+	biometric_fix_try(slide, say);
 	activation = replace_method("SBLockdownManager", "_setupActivationState", 0x2274356b8UL, (IMP)setup_activation_state,
 	    NULL);
 	_dyld_register_func_for_add_image(image_added);         /* Siri's orb, whose framework comes late */

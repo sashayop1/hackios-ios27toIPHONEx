@@ -10,6 +10,13 @@
 
 const struct hakios_board hakios_boards[] = {
 	{
+		.name = "apple-d221",
+		.description = "Apple iPhone X (D221AP)",
+		.soc = "apple-t8015",
+		.features = 0,
+		.backlight = { .type = HAKIOS_BACKLIGHT_SOFT },
+	},
+	{
 		.name = "qemu-virt",
 		.description = "QEMU virt (aarch64)",
 		.soc = "qemu-virt",
@@ -17,14 +24,38 @@ const struct hakios_board hakios_boards[] = {
 		.backlight = { .type = HAKIOS_BACKLIGHT_SOFT },
 		.virtio = { .mmio = 0x0a000000, .transports = 32 },
 	},
+	{
+		.name = "redmi-note-10-je",
+		.description = "Xiaomi Redmi Note 10 JE",
+		.soc = "sm4350",
+		.features = HAKIOS_HAS_CPUFREQ_EPSS | HAKIOS_HAS_BUTTONS_PMIC,
+		.clocks = {
+			.gcc = 0x01400000, .gcc_disp_ahb_cbcr = 0x0,
+			.dispcc = 0x05f00000, .dispcc_mdss_gdscr = 0x0,
+			.dispcc_mdss_ahb_cbcr = 0x0,
+		},
+		.display = { .intf = 0x05e6b800, .scanout_pipe = 0x00000000, .ctl0 = 0x00000000, .scanout_flush_bit = 0, .flip_region = 0x0 },
+		.backlight = { .type = HAKIOS_BACKLIGHT_SOFT },
+		.cpufreq = {
+			.epss = 0x0fd91000, .epss_domain_size = 0x1000,
+			.domain_cores = { 6, 2 },
+			.domains = { 0x0fd91000, 0x0fd92000 },
+		},
+		.spmi = { .core = 0x01c40000, .cnfg = 0x01c0a000, .observer = 0x03e00000, .channels = 0x01e00000, .ee = 0 },
+		.pins = { .tlmm = 0x0a7c0000 },
+		.smmu = { .apps = 0x0c600000, .audio_stream = { 0xa1, 0x0 } },
+		.buttons = { .pon = 0x408, .volume_up = 0x0c1, .pon_name = "the PM6150L's power-on block", .volume_up_name = "GPIO2 of the PM6350" },
+		.rtc = { .peripheral = 0x661, .name = "the PMK8350's RTC" },
+		.mic = { .wired = 1, .codec_reset = 83 },
+	},
 };
 
 const unsigned hakios_board_count = sizeof(hakios_boards) / sizeof(hakios_boards[0]);
 
 /* the features by their bit, as board.dts spells them */
-const char *const hakios_feature_names[] = { "cpufreq-epss", "ddr-rpmh", "battery-uefi", "buttons-pmic", "adsp", "touch-goodix", "touch-ft3658u", "speaker-aw88261", "haptic-aw86927", "torch-pm8350c", "camera-sm7325", "wifi-wcn6750", "mic-wcd938x", "display-scan", "gpu-a660", "virtio", "cpufreq-scmi", "bluetooth-wcn-uart", "modem-sm7325", "imu-lsm6dso", "imu-bmi160", "touch-ft5x06" };
+const char *const hakios_feature_names[] = { "cpufreq-epss", "ddr-rpmh", "battery-uefi", "buttons-pmic", "adsp", "touch-goodix", "touch-ft3658u", "speaker-aw88261", "haptic-aw86927", "torch-pm8350c", "camera-sm7325", "wifi-wcn6750", "mic-wcd938x", "display-scan", "gpu-a660", "virtio", "cpufreq-scmi", "bluetooth-wcn-uart", "modem-sm7325", "imu-lsm6dso", "imu-bmi160", "touch-ft5x06", "bluetooth-wcn6750" };
 const unsigned hakios_feature_count = sizeof(hakios_feature_names) / sizeof(hakios_feature_names[0]);
 /* ... and room for all of them in one line, a space between two and the end */
-#define HAKIOS_FEATURES_TEXT 274
+#define HAKIOS_FEATURES_TEXT 292
 
 #endif /* _HAKIOS_BOARD_TABLE_H */

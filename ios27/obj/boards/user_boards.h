@@ -12,7 +12,9 @@ struct hakios_user_board {
 };
 
 static const struct hakios_user_board hakios_user_boards[] = {
+	{ "apple-d221", 0 },
 	{ "qemu-virt", 0 },
+	{ "redmi-note-10-je", 0 },
 };
 
 #endif /* _HAKIOS_BOARDS_H */
