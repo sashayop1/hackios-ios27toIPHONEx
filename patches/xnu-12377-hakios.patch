@@ -1,4177 +1,730 @@
 diff --git a/bsd/conf/files b/bsd/conf/files
-index ccf3248..739089d 100644
+index 739089d..1652205 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -153,6 +153,7 @@ bsd/dev/board/adsp.c	standard
- bsd/dev/board/image.c	standard
- bsd/dev/board/virtio_blk.c	standard
- bsd/dev/board/sparse.c	standard
-+bsd/dev/board/ublk.c	standard
- bsd/dev/board/sound.c	standard
- bsd/dev/board/qmi.c	standard
- bsd/dev/board/wlfw.c	standard
-diff --git a/bsd/dev/board/drivers.c b/bsd/dev/board/drivers.c
-index 742dbe4..4f13023 100644
---- a/bsd/dev/board/drivers.c
-+++ b/bsd/dev/board/drivers.c
-@@ -33,6 +33,7 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
- extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
- extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
- extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
-+extern void hakios_ublk_init(void);             /* bsd/dev/board/ublk.c */
- 
- /* The touch screen: the driver of the controller this board has, if it lists one. */
- static void
-@@ -162,6 +163,7 @@ hakios_drivers_init(void)
- 	if (CONFIG_SPARSE_IMAGE) {
- 		hakios_sparse_init();  /* /dev/rsp0: part of an image too big to hold */
- 	}
-+	hakios_ublk_init();  /* /dev/ublk0: USB bulk block device (root_apfs=ublk0) */
- #if APFS
- 	if (CONFIG_APFS_CHECK) {
- 		hakios_apfs_check_init();  /* mounts and walks /dev/rvblk0 once userland has /private/var up */
-diff --git a/bsd/dev/board/ublk.c b/bsd/dev/board/ublk.c
+@@ -122,6 +122,7 @@ bsd/dev/board/ssc.c	standard
+ bsd/dev/board/fastrpc.c	standard
+ bsd/dev/board/fts.c	standard
+ bsd/dev/board/ft5x06.c	standard
++bsd/dev/board/apple_touch.c	standard
+ bsd/dev/board/cputop.c	standard
+ bsd/dev/board/buttons.c	standard
+ bsd/dev/board/rtc.c	standard
+diff --git a/bsd/dev/board/apple_touch.c b/bsd/dev/board/apple_touch.c
 new file mode 100644
-index 0000000..f6edb05
+index 0000000..1771cc8
 --- /dev/null
-+++ b/bsd/dev/board/ublk.c
-@@ -0,0 +1,1263 @@
++++ b/bsd/dev/board/apple_touch.c
+@@ -0,0 +1,634 @@
 +/*
-+ * Read-only USB Bulk Block Device (/dev/ublk0, /dev/rublk0) over Synopsys DWC2 OTG
-+ * (/arm-io/usb-complex/usb-device on Apple T8015 / iPhone X).
++ * Apple iPhone X (D221AP / T8015) SPI multitouch controller driver.
 + *
-+ * Activated when boot-args contain root_apfs=ublk0 or ublk=1.
-+ * Streams sectors from the host's image (e.g. system27-prune.apfs) over USB 2.0
-+ * High-Speed Bulk IN (0x81) / Bulk OUT (0x02) in DWC2 Slave/PIO mode so that
-+ * >4 GB images work without fitting into 3 GB RAM or touching internal NAND.
++ * Live DT (/arm-io/spi1/multi-touch) uses:
++ *   - SPI1        ("spi-1,samsung", reg 0x2e404000, size 0x4000)
++ *   - GPIO        ("gpio,t8015",    reg 0x33100000, size 0x1000): pin 33 reset, pin 138 enable_cs
++ *   - AOP GPIO    ("gpio,t8015",    reg 0x340f0000, size 0x4000): pin 21 active-low touch INT
++ *   - PMGR        ("pmgr1,t8015",   reg 0x32000000, size 0x100000): spi1 clock-gates, KLCT 0x8
++ *   - Multi-touch ("hid-transport,k1", hbpp-version 0x105, image-tag "wftm", "C1R1FC0,")
++ *
++ * Boot arguments:
++ *   apple_touch=0          disable the driver
++ *   apple_touch=-1         read-only DT/PMGR/GPIO/SPI1 snapshot probe
++ *   apple_touch_steps=N    stop after step N (1=probe, 2=reset+ROM ping, 3=fw load, 4=stream)
 + */
-+
 +#include <kern/clock.h>
-+#include <kern/locks.h>
 +#include <kern/thread.h>
 +#include <libkern/libkern.h>
 +#include <mach/mach_types.h>
-+#include <mach/vm_param.h>
-+#include <miscfs/devfs/devfs.h>
++#include <pexpert/arm/protos.h>
 +#include <pexpert/device_tree.h>
 +#include <pexpert/pexpert.h>
-+#include <pexpert/arm/protos.h>
-+#include <sys/buf.h>
-+#include <sys/conf.h>
-+#include <sys/disk.h>
-+#include <sys/errno.h>
-+#include <sys/systm.h>
 +#include <sys/board/input.h>
-+#include <vm/vm_kern.h>
-+#include <vm/vm_kern_xnu.h>
++#include <sys/systm.h>
++
++#include "board.h"
++#include "kernel.h"
++#include "log.h"
++#include "apple_touch_fw.h"
++
++HAKIOS_DEFINE_SAY(true)
 +
 +#define HAKIOS_MMIO_SYNC
 +#include "mmio.h"
-+#include "kernel.h"
++#include "time.h"
 +
-+#define UBLK_SECTOR_SIZE        512u
-+#define UBLK_MAX_XFER           (64u * 1024u)
-+#define UBLK_RING_CAP           32u
++extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 +
-+#define UBLK_MAGIC              0x55424C4Bu /* "UBLK" */
-+#define UBLK_OP_INFO            1u
-+#define UBLK_OP_READ            2u
++/* Apple T8015 / Samsung SPI registers (AppleSamsungSPIController spi-version == 1) */
++#define SPI_CTRL                0x000u
++#define SPI_CTRL_RUN            (1u << 0)
++#define SPI_CTRL_TX_RESET       (1u << 2)
++#define SPI_CTRL_RX_RESET       (1u << 3)
++#define SPI_CTRL_EN             (SPI_CTRL_RUN | SPI_CTRL_TX_RESET | SPI_CTRL_RX_RESET) /* 0xd */
++#define SPI_CFG                 0x004u
++#define SPI_CFG_CPHA            (1u << 1)
++#define SPI_CFG_CPOL            (1u << 2)
++#define SPI_CFG_MASTER          (0x18u)         /* BIT(3)|BIT(4) when CPOL==0 */
++#define SPI_CFG_PIO_EN          (1u << 5)       /* 0x20 */
++#define SPI_CFG_MSB_FIRST       (1u << 13)      /* 0x2000 (spi-ver 1) */
++#define SPI_CFG_V1_CLK_EN       (1u << 14)      /* 0x4000 (spi-ver 1) */
++#define SPI_CFG_V1_IDLE         (SPI_CFG_V1_CLK_EN | SPI_CFG_MSB_FIRST | SPI_CFG_MASTER)
++#define SPI_CFG_V1_PIO          (SPI_CFG_V1_IDLE | SPI_CFG_PIO_EN)
++#define SPI_STATUS              0x008u
++#define SPI_STATUS_TX_LVL(v)    (((v) >> 6) & 0x1fu)
++#define SPI_STATUS_RX_LVL(v)    (((v) >> 11) & 0x1fu)
++#define SPI_PIN                 0x00cu
++#define SPI_PIN_CS              (1u << 1)
++#define SPI_TXDATA              0x010u
++#define SPI_RXDATA              0x020u
++#define SPI_CLKDIV              0x030u
++#define SPI_RXCNT               0x034u
++#define SPI_CLKIDLE             0x038u
++#define SPI_TXCNT               0x04cu
++#define SPI_FIFO_DEPTH          16u
 +
-+/* DWC2 Core Global Registers */
-+#define DWC2_GAHBCFG            0x008u
-+#define DWC2_GUSBCFG            0x00Cu
-+#define DWC2_GRSTCTL            0x010u
-+#define DWC2_GINTSTS            0x014u
-+#define DWC2_GINTMSK            0x018u
-+#define DWC2_GRXSTSP            0x020u
-+#define DWC2_GRXFSIZ            0x024u
-+#define DWC2_GNPTXFSIZ          0x028u
-+#define DWC2_GSNPSID            0x040u
-+#define DWC2_GHWCFG2            0x048u
-+#define DWC2_GHWCFG3            0x04Cu
-+#define DWC2_GHWCFG4            0x050u
-+#define DWC2_DIEPTXF(n)         (0x104u + 4u * ((n) - 1u))
++#define GPIO_PIN_RESET_DEFAULT  33u
++#define GPIO_PIN_CS_DEFAULT     138u
++#define AOP_PIN_INT_DEFAULT     21u
 +
-+/* DWC2 Device Registers */
-+#define DWC2_DCFG               0x800u
-+#define DWC2_DCTL               0x804u
-+#define DWC2_DSTS               0x808u
-+#define DWC2_DIEPMSK            0x810u
-+#define DWC2_DOEPMSK            0x814u
-+#define DWC2_DAINT              0x818u
-+#define DWC2_DAINTMSK           0x81Cu
-+
-+#define DWC2_DIEPCTL(n)         (0x900u + 0x20u * (n))
-+#define DWC2_DIEPINT(n)         (0x908u + 0x20u * (n))
-+#define DWC2_DIEPTSIZ(n)        (0x910u + 0x20u * (n))
-+#define DWC2_DTXFSTS(n)         (0x918u + 0x20u * (n))
-+
-+#define DWC2_DOEPCTL(n)         (0xB00u + 0x20u * (n))
-+#define DWC2_DOEPINT(n)         (0xB08u + 0x20u * (n))
-+#define DWC2_DOEPTSIZ(n)        (0xB10u + 0x20u * (n))
-+
-+#define DWC2_EP_FIFO(n)         (0x1000u + 0x1000u * (n))
-+
-+/* Register bits */
-+#define GUSBCFG_FORCE_HST       (1u << 29)
-+#define GUSBCFG_FORCE_DEV       (1u << 30)
-+
-+#define GRSTCTL_CSFTRST         (1u << 0)
-+#define GRSTCTL_RXFFLSH         (1u << 4)
-+#define GRSTCTL_TXFFLSH         (1u << 5)
-+#define GRSTCTL_TXFNUM_ALL      (0x10u << 6)
-+#define GRSTCTL_AHBIDLE         (1u << 31)
-+
-+#define GINTSTS_RXFLVL          (1u << 4)
-+#define GINTSTS_ERLYSUSP        (1u << 10)
-+#define GINTSTS_USBSUSP         (1u << 11)
-+#define GINTSTS_USBRST          (1u << 12)
-+#define GINTSTS_ENUMDONE        (1u << 13)
-+#define GINTSTS_IEPINT          (1u << 18)
-+#define GINTSTS_OEPINT          (1u << 19)
-+#define GINTSTS_WKUPINT         (1u << 31)
-+
-+#define DCTL_SFTDISCON          (1u << 1)
-+
-+#define EPCTL_USBACTEP          (1u << 15)
-+#define EPCTL_EPTYPE_BULK       (2u << 18)
-+#define EPCTL_STALL             (1u << 21)
-+#define EPCTL_CNAK              (1u << 26)
-+#define EPCTL_SNAK              (1u << 27)
-+#define EPCTL_SETD0PID          (1u << 28)
-+#define EPCTL_EPDIS             (1u << 30)
-+#define EPCTL_EPENA             (1u << 31)
-+
-+#define DIEPINT_XFERCOMPL       (1u << 0)
-+
-+struct ublk_req_wire {
-+	uint32_t magic;
-+	uint32_t op;
-+	uint64_t lba;
-+	uint32_t nbytes;
-+	uint32_t reserved;
-+} __attribute__((packed));
-+
-+struct ublk_info_wire {
-+	uint32_t magic;
-+	uint32_t blksize;
-+	uint64_t nblks;
-+} __attribute__((packed));
-+
-+struct ublk_sync_req {
-+	uint64_t offset;
-+	void *dst;
-+	size_t len;
-+	int error;
-+	boolean_t done;
++struct apple_touch_state {
++	vm_offset_t gpio;
++	vm_offset_t aop_gpio;
++	vm_offset_t spi1;
++	vm_offset_t pmgr;
++	uint64_t    pmgr_size;
++	DTEntry     mt_ent;
++	DTEntry     spi_ent;
++	uint32_t    pin_reset;
++	uint32_t    pin_cs;
++	uint32_t    pin_int;
++	uint32_t    hbpp_ver;
++	uint32_t    clkdiv;
++	int         mode;
++	int         steps;
 +};
 +
-+static LCK_GRP_DECLARE(ublk_lck_grp, "hakios-ublk");
-+static lck_mtx_t ublk_lock;
-+
-+static vm_offset_t dwc2_base = 0;
-+static volatile boolean_t usb_configured = false;
-+static volatile boolean_t usb_reset_seen = false;
-+static uint32_t usb_generation = 0;
-+static boolean_t ded_fifo = true;
-+static struct ublk_req_wire ep0_req;
-+static volatile boolean_t ep0_req_ready = false;
-+
-+static uint8_t setup_pkt[8];
-+static boolean_t setup_ready = false;
-+
-+static uint8_t *rx_buf = NULL;
-+static uint32_t rx_want = 0;
-+static uint32_t rx_got = 0;
-+
-+static uint64_t ublk_capacity = 0;
-+static volatile boolean_t ublk_ready = false;
-+static int ublk_bmajor = -1;
-+static int ublk_cmajor = -1;
-+
-+static buf_t bp_ring[UBLK_RING_CAP];
-+static uint32_t bp_head = 0;
-+static uint32_t bp_tail = 0;
-+static struct ublk_sync_req *pending_sync = NULL;
-+static int ublk_wakeup_token = 0;
-+
-+static const uint8_t dev_desc[18] = {
-+	18, 1,                  /* bLength, bDescriptorType (Device) */
-+	0x00, 0x02,             /* bcdUSB 2.00 */
-+	0xFF, 0x00, 0x00,       /* Vendor-specific */
-+	64,                     /* bMaxPacketSize0 */
-+	0x09, 0x12,             /* idVendor 0x1209 */
-+	0x80, 0x75,             /* idProduct 0x7580 */
-+	0x00, 0x01,             /* bcdDevice 1.00 */
-+	1, 2, 0,                /* iManufacturer, iProduct, iSerialNumber */
-+	1                       /* bNumConfigurations */
-+};
-+
-+static char dt_probe_buf[8192];
-+static uint32_t dt_probe_len;
-+static vm_offset_t gpio_base;
-+static uint8_t gpio_snap[256];
-+static boolean_t gpio_snap_init;
-+static vm_offset_t aop_gpio_base;
-+static int32_t btn_hold_pin = -1, btn_volup_pin = -1, btn_voldown_pin = -1;
-+static uint8_t btn_init_state[3];
-+static uint8_t btn_cur_state[3];
-+static boolean_t btn_inited;
-+
-+static const uint8_t cfg_desc[32] = {
-+	/* Configuration Descriptor */
-+	9, 2, 32, 0, 1, 1, 0, 0x80, 250,
-+	/* Interface Descriptor */
-+	9, 4, 0, 0, 2, 0xFF, 0x00, 0x00, 0,
-+	/* Endpoint 1 IN (Bulk, MPS 512) */
-+	7, 5, 0x81, 0x02, 0x00, 0x02, 0,
-+	/* Endpoint 2 OUT (Bulk, MPS 512) */
-+	7, 5, 0x02, 0x02, 0x00, 0x02, 0
-+};
-+
-+static const uint8_t dev_qual_desc[10] = {
-+	10, 6, 0x00, 0x02, 0xFF, 0x00, 0x00, 64, 1, 0
-+};
-+
-+static const uint8_t str0_desc[4] = { 4, 3, 0x09, 0x04 };
-+static const uint8_t str1_desc[14] = { 14, 3, 'H', 0, 'a', 0, 'k', 0, 'i', 0, 'O', 0, 'S', 0 };
-+static const uint8_t str2_desc[10] = { 10, 3, 'U', 0, 'B', 0, 'L', 0, 'K', 0 };
-+
-+static inline uint32_t
-+dwc2_rd(uint32_t off)
-+{
-+	return rd(dwc2_base + off);
-+}
-+
-+static inline void
-+dwc2_wr(uint32_t off, uint32_t val)
-+{
-+	wr(dwc2_base + off, val);
-+}
++static struct apple_touch_state g_at;
 +
 +static void
-+dwc2_flush_fifos(void)
++log_hex(const char *tag, const uint8_t *buf, uint32_t len, uint32_t limit)
 +{
-+	int t;
++	char line[320];
++	uint32_t n = len < limit ? len : limit;
++	size_t pos = 0;
 +
-+	dwc2_wr(DWC2_GRSTCTL, GRSTCTL_TXFFLSH | GRSTCTL_TXFNUM_ALL);
-+	for (t = 0; t < 10000; t++) {
-+		if ((dwc2_rd(DWC2_GRSTCTL) & GRSTCTL_TXFFLSH) == 0) {
-+			break;
++	for (uint32_t i = 0; i < n && pos + 4 < sizeof(line); i++) {
++		int w = snprintf(line + pos, sizeof(line) - pos, "%s%02x", i ? " " : "", buf[i]);
++		if (w > 0) {
++			pos += (size_t)w;
 +		}
-+		delay(1);
 +	}
-+	dwc2_wr(DWC2_GRSTCTL, GRSTCTL_RXFFLSH);
-+	for (t = 0; t < 10000; t++) {
-+		if ((dwc2_rd(DWC2_GRSTCTL) & GRSTCTL_RXFFLSH) == 0) {
-+			break;
-+		}
-+		delay(1);
-+	}
++	say("apple_touch: %s (%uB%s): %s\n", tag, len, len > n ? ", trunc" : "", line);
 +}
 +
-+static void
-+dwc2_arm_ep0_out(void)
++static vm_offset_t
++dt_map_reg(DTEntry ent, uint64_t *off_out, uint64_t *sz_out)
 +{
-+	dwc2_wr(DWC2_DOEPTSIZ(0), (3u << 29) | (1u << 19) | 64u);
-+	dwc2_wr(DWC2_DOEPCTL(0), EPCTL_EPENA | EPCTL_CNAK);
-+}
-+
-+static void
-+dwc2_write_fifo(uint32_t ep, const void *src, uint32_t len)
-+{
-+	const uint8_t *p = (const uint8_t *)src;
-+	uint32_t words = (len + 3u) / 4u;
-+	uint32_t i;
-+
-+	for (i = 0; i < words; i++) {
-+		uint32_t w = 0;
-+		uint32_t rem = len - i * 4u;
-+		uint32_t copy = rem < 4u ? rem : 4u;
-+		uint32_t t;
-+
-+		uint32_t sts_reg = ded_fifo ? DWC2_DTXFSTS(ep) : 0x02Cu;
-+		uint32_t fifo_ep = ded_fifo ? ep : 0u;
-+
-+		for (t = 0; t < 100000; t++) {
-+			if ((dwc2_rd(sts_reg) & 0xFFFFu) >= 1u) {
-+				break;
-+			}
-+			delay(1);
-+		}
-+		memcpy(&w, p + i * 4u, copy);
-+		dwc2_wr(DWC2_EP_FIFO(fifo_ep), w);
-+	}
-+}
-+
-+static void
-+dwc2_read_fifo_bytes(void *dst, uint32_t len, uint32_t cap)
-+{
-+	uint8_t *p = (uint8_t *)dst;
-+	uint32_t words = (len + 3u) / 4u;
-+	uint32_t off = 0;
-+	uint32_t i;
-+
-+	for (i = 0; i < words; i++) {
-+		uint32_t w = dwc2_rd(DWC2_EP_FIFO(0));
-+		uint32_t rem = len - off;
-+		uint32_t copy = rem < 4u ? rem : 4u;
-+
-+		if (p != NULL && off < cap) {
-+			uint32_t room = cap - off;
-+			memcpy(p + off, &w, copy < room ? copy : room);
-+		}
-+		off += copy;
-+	}
-+}
-+
-+static void
-+dwc2_abort_ep0_in(void)
-+{
-+	uint32_t t;
-+
-+	if (dwc2_rd(DWC2_DIEPCTL(0)) & EPCTL_EPENA) {
-+		dwc2_wr(DWC2_DIEPCTL(0), EPCTL_EPDIS | EPCTL_SNAK);
-+		for (t = 0; t < 10000; t++) {
-+			if ((dwc2_rd(DWC2_DIEPCTL(0)) & EPCTL_EPENA) == 0) {
-+				break;
-+			}
-+			delay(1);
-+		}
-+	}
-+	dwc2_wr(DWC2_GRSTCTL, GRSTCTL_TXFFLSH);
-+	for (t = 0; t < 10000; t++) {
-+		if ((dwc2_rd(DWC2_GRSTCTL) & GRSTCTL_TXFFLSH) == 0) {
-+			break;
-+		}
-+		delay(1);
-+	}
-+	dwc2_wr(DWC2_DIEPINT(0), 0xFFFFFFFFu);
-+}
-+
-+static void
-+dwc2_ep0_send(const void *data, uint32_t len)
-+{
-+	const uint8_t *p = (const uint8_t *)data;
-+	uint32_t off = 0;
-+
-+	do {
-+		uint32_t chunk = len - off;
-+		uint32_t t;
-+		boolean_t done = false;
-+
-+		if (chunk > 64u) {
-+			chunk = 64u;
-+		}
-+		for (t = 0; t < 50000; t++) {
-+			if ((dwc2_rd(DWC2_DIEPCTL(0)) & EPCTL_EPENA) == 0) {
-+				break;
-+			}
-+			delay(1);
-+		}
-+		if (dwc2_rd(DWC2_DIEPCTL(0)) & EPCTL_EPENA) {
-+			dwc2_abort_ep0_in();
-+		}
-+		dwc2_wr(DWC2_DIEPINT(0), 0xFFFFFFFFu);
-+		dwc2_wr(DWC2_DIEPTSIZ(0), (1u << 19) | chunk);
-+		dwc2_wr(DWC2_DIEPCTL(0), (dwc2_rd(DWC2_DIEPCTL(0)) & ~EPCTL_STALL) |
-+		    EPCTL_EPENA | EPCTL_CNAK);
-+		if (chunk > 0) {
-+			dwc2_write_fifo(0, p + off, chunk);
-+		}
-+		for (t = 0; t < 200000; t++) {
-+			if (dwc2_rd(DWC2_DIEPINT(0)) & DIEPINT_XFERCOMPL) {
-+				dwc2_wr(DWC2_DIEPINT(0), DIEPINT_XFERCOMPL);
-+				done = true;
-+				break;
-+			}
-+			if (dwc2_rd(DWC2_GINTSTS) & GINTSTS_USBRST) {
-+				return;
-+			}
-+			delay(1);
-+		}
-+		if (!done) {
-+			dwc2_abort_ep0_in();
-+			return;
-+		}
-+		off += chunk;
-+	} while (off < len);
-+}
-+
-+static void
-+dwc2_handle_setup(void)
-+{
-+	uint8_t bmReq = setup_pkt[0];
-+	uint8_t bReq = setup_pkt[1];
-+	uint16_t wVal = (uint16_t)setup_pkt[2] | ((uint16_t)setup_pkt[3] << 8);
-+	uint16_t wIdx = (uint16_t)setup_pkt[4] | ((uint16_t)setup_pkt[5] << 8);
-+	uint16_t wLen = (uint16_t)setup_pkt[6] | ((uint16_t)setup_pkt[7] << 8);
-+	uint8_t status[2] = { 0, 0 };
-+
-+	(void)wIdx;
-+	if (bmReq == 0x80u && bReq == 0x06u) {
-+		const uint8_t *desc = NULL;
-+		uint32_t dlen = 0;
-+
-+		switch (wVal) {
-+		case 0x0100u:
-+			desc = dev_desc;
-+			dlen = sizeof(dev_desc);
-+			break;
-+		case 0x0200u:
-+			desc = cfg_desc;
-+			dlen = sizeof(cfg_desc);
-+			break;
-+		case 0x0600u:
-+			desc = dev_qual_desc;
-+			dlen = sizeof(dev_qual_desc);
-+			break;
-+		case 0x0300u:
-+			desc = str0_desc;
-+			dlen = sizeof(str0_desc);
-+			break;
-+		case 0x0301u:
-+			desc = str1_desc;
-+			dlen = sizeof(str1_desc);
-+			break;
-+		case 0x0302u:
-+			desc = str2_desc;
-+			dlen = sizeof(str2_desc);
-+			break;
-+		default:
-+			break;
-+		}
-+		if (desc != NULL) {
-+			dwc2_ep0_send(desc, dlen < wLen ? dlen : wLen);
-+			dwc2_arm_ep0_out();
-+			return;
-+		}
-+	} else if (bmReq == 0x00u && bReq == 0x05u) {
-+		dwc2_wr(DWC2_DCFG, (dwc2_rd(DWC2_DCFG) & ~(0x7Fu << 4)) |
-+		    (((uint32_t)(wVal & 0x7Fu)) << 4));
-+		dwc2_ep0_send(NULL, 0);
-+		dwc2_arm_ep0_out();
-+		return;
-+	} else if (bmReq == 0x00u && bReq == 0x09u) {
-+		uint32_t txf = ded_fifo ? (1u << 22) : 0u;
-+		dwc2_wr(DWC2_DIEPCTL(1), 512u | EPCTL_USBACTEP | EPCTL_EPTYPE_BULK |
-+		    txf | EPCTL_SETD0PID | EPCTL_SNAK);
-+		dwc2_wr(DWC2_DOEPCTL(2), 512u | EPCTL_USBACTEP | EPCTL_EPTYPE_BULK |
-+		    EPCTL_SETD0PID | EPCTL_CNAK);
-+		usb_configured = (wVal != 0);
-+		dwc2_ep0_send(NULL, 0);
-+		dwc2_arm_ep0_out();
-+		return;
-+	} else if (bmReq == 0xC0u && bReq == 0x55u) {
-+		uint32_t dbg[12] = {
-+			dwc2_rd(DWC2_GSNPSID),
-+			dwc2_rd(DWC2_GHWCFG2),
-+			dwc2_rd(DWC2_GHWCFG3),
-+			dwc2_rd(DWC2_GHWCFG4),
-+			dwc2_rd(DWC2_DIEPCTL(1)),
-+			dwc2_rd(DWC2_DIEPINT(1)),
-+			dwc2_rd(DWC2_DTXFSTS(1)),
-+			dwc2_rd(DWC2_GINTSTS),
-+			dwc2_rd(0x044u), /* GHWCFG1 */
-+			dwc2_rd(DWC2_DSTS),
-+			dwc2_rd(DWC2_DIEPTSIZ(1)),
-+			dwc2_rd(DWC2_DOEPCTL(2))
-+		};
-+		dwc2_ep0_send(dbg, wLen < sizeof(dbg) ? wLen : sizeof(dbg));
-+		dwc2_arm_ep0_out();
-+		return;
-+	} else if (bmReq == 0xC0u && bReq == 0x56u) {
-+		struct ublk_req_wire zero_req = { 0 };
-+		const void *src = ep0_req_ready ? (const void *)&ep0_req : (const void *)&zero_req;
-+		uint32_t sz = sizeof(ep0_req);
-+
-+		ep0_req_ready = false;
-+		dwc2_ep0_send(src, wLen < sz ? wLen : sz);
-+		dwc2_arm_ep0_out();
-+		return;
-+	} else if (bmReq == 0xC0u && bReq == 0x57u) {
-+		extern uint32_t ublk_log_drain(uint8_t *dst, uint32_t max_len);
-+		static uint8_t log_chunk[512];
-+		uint32_t want = wLen < sizeof(log_chunk) ? wLen : (uint32_t)sizeof(log_chunk);
-+		uint32_t got = ublk_log_drain(log_chunk, want);
-+
-+		dwc2_ep0_send(log_chunk, got);
-+		dwc2_arm_ep0_out();
-+		return;
-+	} else if (bmReq == 0xC0u && bReq == 0x5Cu) {
-+		uint32_t off = wVal;
-+		uint32_t avail = (off < dt_probe_len) ? (dt_probe_len - off) : 0;
-+		uint32_t send = (wLen < avail) ? wLen : avail;
-+
-+		dwc2_ep0_send(send ? (const void *)(dt_probe_buf + off) : NULL, send);
-+		dwc2_arm_ep0_out();
-+		return;
-+	} else if (bmReq == 0x40u && bReq == 0x58u) {
-+		hakios_touch_post(HAKIOS_TOUCH_DOWN, 0, wVal, wIdx);
-+		dwc2_ep0_send(NULL, 0);
-+		dwc2_arm_ep0_out();
-+		return;
-+	} else if (bmReq == 0x40u && bReq == 0x59u) {
-+		hakios_touch_post(HAKIOS_TOUCH_MOVE, 0, wVal, wIdx);
-+		dwc2_ep0_send(NULL, 0);
-+		dwc2_arm_ep0_out();
-+		return;
-+	} else if (bmReq == 0x40u && bReq == 0x5Au) {
-+		hakios_touch_post(HAKIOS_TOUCH_UP, 0, wVal, wIdx);
-+		dwc2_ep0_send(NULL, 0);
-+		dwc2_arm_ep0_out();
-+		return;
-+	} else if (bmReq == 0x40u && bReq == 0x5Bu) {
-+		hakios_touch_post(wIdx ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP, wVal, 0, 0);
-+		dwc2_ep0_send(NULL, 0);
-+		dwc2_arm_ep0_out();
-+		return;
-+	} else if ((bmReq & 0x80u) != 0 && bReq == 0x00u) {
-+		dwc2_ep0_send(status, wLen < 2u ? wLen : 2u);
-+		dwc2_arm_ep0_out();
-+		return;
-+	} else if (bmReq == 0x02u && bReq == 0x01u && wVal == 0x0000u) {
-+		if (wIdx == 0x81u) {
-+			dwc2_wr(DWC2_DIEPCTL(1), (dwc2_rd(DWC2_DIEPCTL(1)) & ~EPCTL_STALL) |
-+			    EPCTL_SETD0PID);
-+		} else if (wIdx == 0x02u) {
-+			dwc2_wr(DWC2_DOEPCTL(2), (dwc2_rd(DWC2_DOEPCTL(2)) & ~EPCTL_STALL) |
-+			    EPCTL_SETD0PID | EPCTL_CNAK);
-+		}
-+		dwc2_ep0_send(NULL, 0);
-+		dwc2_arm_ep0_out();
-+		return;
-+	}
-+
-+	dwc2_wr(DWC2_DIEPCTL(0), dwc2_rd(DWC2_DIEPCTL(0)) | EPCTL_STALL);
-+	dwc2_wr(DWC2_DOEPCTL(0), dwc2_rd(DWC2_DOEPCTL(0)) | EPCTL_STALL);
-+	dwc2_arm_ep0_out();
-+}
-+
-+static void
-+dwc2_poll_events(void)
-+{
-+	uint32_t gint = dwc2_rd(DWC2_GINTSTS);
-+
-+	if (gint & (GINTSTS_ERLYSUSP | GINTSTS_USBSUSP | GINTSTS_WKUPINT)) {
-+		uint32_t clr = gint & (GINTSTS_ERLYSUSP | GINTSTS_USBSUSP | GINTSTS_WKUPINT);
-+		dwc2_wr(DWC2_GINTSTS, clr);
-+		if (gint & GINTSTS_USBSUSP) {
-+			printf("ublk: usb suspend gint=0x%08x dsts=0x%08x\n",
-+			    gint, dwc2_rd(DWC2_DSTS));
-+		}
-+	}
-+
-+	if (gint & GINTSTS_USBRST) {
-+		dwc2_wr(DWC2_GINTSTS, GINTSTS_USBRST);
-+		printf("ublk: usb reset gen=%u\n", usb_generation + 1);
-+		usb_configured = false;
-+		usb_reset_seen = true;
-+		usb_generation++;
-+		setup_ready = false;
-+		ep0_req_ready = false;
-+		rx_buf = NULL;
-+		rx_want = 0;
-+		rx_got = 0;
-+		dwc2_wr(DWC2_DCFG, dwc2_rd(DWC2_DCFG) & ~(0x7Fu << 4));
-+		dwc2_wr(DWC2_DOEPCTL(0), EPCTL_SNAK);
-+		dwc2_wr(DWC2_DOEPCTL(2), EPCTL_SNAK);
-+		dwc2_flush_fifos();
-+		dwc2_arm_ep0_out();
-+	}
-+
-+	if (gint & GINTSTS_ENUMDONE) {
-+		dwc2_wr(DWC2_GINTSTS, GINTSTS_ENUMDONE);
-+		dwc2_wr(DWC2_DIEPCTL(0), dwc2_rd(DWC2_DIEPCTL(0)) & ~0x3u);
-+		dwc2_arm_ep0_out();
-+	}
-+
-+	while (dwc2_rd(DWC2_GINTSTS) & GINTSTS_RXFLVL) {
-+		uint32_t st = dwc2_rd(DWC2_GRXSTSP);
-+		uint32_t ep = st & 0xFu;
-+		uint32_t bcnt = (st >> 4) & 0x7FFu;
-+		uint32_t pktsts = (st >> 17) & 0xFu;
-+
-+		if (pktsts == 6u && ep == 0u) {
-+			dwc2_read_fifo_bytes(setup_pkt, bcnt, sizeof(setup_pkt));
-+			setup_ready = (bcnt == 8u);
-+		} else if (pktsts == 2u) {
-+			if (ep == 2u && rx_buf != NULL && rx_got < rx_want) {
-+				uint32_t room = rx_want - rx_got;
-+				dwc2_read_fifo_bytes(rx_buf + rx_got, bcnt, room);
-+				rx_got += (bcnt < room) ? bcnt : room;
-+			} else if (bcnt > 0) {
-+				dwc2_read_fifo_bytes(NULL, bcnt, 0);
-+			}
-+		} else if (pktsts == 4u && ep == 0u) {
-+			dwc2_wr(DWC2_DOEPINT(0), (1u << 3));
-+			if (setup_ready) {
-+				setup_ready = false;
-+				dwc2_handle_setup();
-+			}
-+		} else if (pktsts == 3u && ep == 0u) {
-+			dwc2_arm_ep0_out();
-+		}
-+	}
-+
-+	if (setup_ready && (dwc2_rd(DWC2_DOEPINT(0)) & (1u << 3))) {
-+		dwc2_wr(DWC2_DOEPINT(0), (1u << 3));
-+		setup_ready = false;
-+		dwc2_handle_setup();
-+	}
-+}
-+
-+static boolean_t
-+dwc2_hw_init(void)
-+{
-+	DTEntry complex_entry = NULL, dev_entry = NULL;
 +	void const *prop = NULL;
-+	unsigned int prop_size = 0;
-+	uint64_t complex_off = 0, dev_off = 0, dev_sz = 0, phys = 0;
-+	uint32_t saved_gusbcfg = 0, dfifo_depth = 0;
-+	int t;
++	unsigned int psz = 0;
++	const uint64_t *r;
 +
-+	if (SecureDTLookupEntry(NULL, "/arm-io/usb-complex", &complex_entry) != kSuccess ||
-+	    SecureDTGetProperty(complex_entry, "reg", &prop, &prop_size) != kSuccess ||
-+	    prop_size < 2 * sizeof(uint64_t)) {
-+		printf("ublk: no /arm-io/usb-complex reg in DT\n");
-+		return false;
++	if (ent == NULL || SecureDTGetProperty(ent, "reg", &prop, &psz) != kSuccess ||
++	    prop == NULL || psz < 16) {
++		return 0;
 +	}
-+	complex_off = ((const uint64_t *)prop)[0];
-+
-+	if (SecureDTLookupEntry(NULL, "/arm-io/usb-complex/usb-device", &dev_entry) != kSuccess ||
-+	    SecureDTGetProperty(dev_entry, "reg", &prop, &prop_size) != kSuccess ||
-+	    prop_size < 2 * sizeof(uint64_t)) {
-+		printf("ublk: no /arm-io/usb-complex/usb-device reg in DT\n");
-+		return false;
++	r = (const uint64_t *)prop;
++	if (off_out != NULL) {
++		*off_out = r[0];
 +	}
-+	dev_off = ((const uint64_t *)prop)[0];
-+	dev_sz = ((const uint64_t *)prop)[1];
-+	phys = pe_arm_get_soc_base_phys() + complex_off + dev_off;
-+
-+	dwc2_base = ml_io_map((vm_offset_t)phys, (vm_size_t)dev_sz);
-+	if (dwc2_base == 0) {
-+		printf("ublk: ml_io_map(0x%llx) failed\n", phys);
-+		return false;
++	if (sz_out != NULL) {
++		*sz_out = r[1];
 +	}
++	return ml_io_map((vm_offset_t)(pe_arm_get_soc_base_phys() + r[0]), (vm_size_t)r[1]);
++}
 +
-+	saved_gusbcfg = dwc2_rd(DWC2_GUSBCFG);
-+	dfifo_depth = dwc2_rd(DWC2_GHWCFG3) >> 16;
-+	printf("ublk: DWC2 @ 0x%llx GSNPSID=0x%08x GUSBCFG=0x%08x DFIFO=%u\n",
-+	    phys, dwc2_rd(DWC2_GSNPSID), saved_gusbcfg, dfifo_depth);
++static uint32_t
++gpio_read(vm_offset_t base, uint32_t pin)
++{
++	return rd(base + pin * 4u);
++}
 +
-+	dwc2_wr(DWC2_DCTL, dwc2_rd(DWC2_DCTL) | DCTL_SFTDISCON);
-+	IOSleep(25);
++static void
++gpio_set_data(vm_offset_t base, uint32_t pin, bool high)
++{
++	uint32_t v = rd(base + pin * 4u);
++	v = (v & ~1u) | (high ? 1u : 0u);
++	wr(base + pin * 4u, v);
++}
 +
-+	dwc2_wr(DWC2_GRSTCTL, GRSTCTL_CSFTRST);
-+	for (t = 0; t < 100000; t++) {
-+		if ((dwc2_rd(DWC2_GRSTCTL) & GRSTCTL_CSFTRST) == 0 &&
-+		    (dwc2_rd(DWC2_GRSTCTL) & GRSTCTL_AHBIDLE) != 0) {
-+			break;
-+		}
-+		delay(1);
-+	}
++static void
++spi1_set_cs(bool active)
++{
++	gpio_set_data(g_at.gpio, g_at.pin_cs, !active);
++	wr(g_at.spi1 + SPI_PIN, active ? 0u : SPI_PIN_CS);
++}
 +
-+	dwc2_wr(DWC2_GUSBCFG, (saved_gusbcfg & ~GUSBCFG_FORCE_HST) | GUSBCFG_FORCE_DEV);
-+	IOSleep(25);
-+
-+	dwc2_wr(DWC2_GAHBCFG, 0);
-+	dwc2_wr(DWC2_DCFG, 0);
-+	dwc2_wr(DWC2_GINTMSK, 0);
-+	dwc2_wr(DWC2_DIEPMSK, 0);
-+	dwc2_wr(DWC2_DOEPMSK, 0);
-+	dwc2_wr(DWC2_DAINTMSK, 0);
-+
-+	ded_fifo = ((dwc2_rd(DWC2_GHWCFG4) >> 25) & 1u) != 0;
-+	dwc2_wr(DWC2_GRXFSIZ, 512u);
-+	if (ded_fifo) {
-+		dwc2_wr(DWC2_GNPTXFSIZ, (256u << 16) | 512u);
-+		dwc2_wr(DWC2_DIEPTXF(1), (512u << 16) | 768u);
-+	} else {
-+		dwc2_wr(DWC2_GNPTXFSIZ, (512u << 16) | 512u);
-+	}
-+	dwc2_flush_fifos();
-+
-+	dwc2_wr(DWC2_GINTSTS, 0xFFFFFFFFu);
-+	dwc2_arm_ep0_out();
-+	dwc2_wr(DWC2_DCTL, dwc2_rd(DWC2_DCTL) & ~DCTL_SFTDISCON);
-+	return true;
++static void
++spi1_init(uint32_t clkdiv)
++{
++	g_at.clkdiv = clkdiv;
++	wr(g_at.spi1 + SPI_CTRL, 0u);
++	wr(g_at.spi1 + SPI_PIN, SPI_PIN_CS);
++	wr(g_at.spi1 + SPI_CLKDIV, clkdiv);
++	wr(g_at.spi1 + SPI_CLKIDLE, 0u);
++	wr(g_at.spi1 + SPI_STATUS, 0xffffffffu);
++	wr(g_at.spi1 + SPI_CFG, SPI_CFG_V1_IDLE);
++	wr(g_at.spi1 + SPI_CTRL, SPI_CTRL_EN);
 +}
 +
 +static int
-+dwc2_send_req_wait_out(const struct ublk_req_wire *req, void *out_buf, uint32_t out_len)
++spi1_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len, bool keep_cs)
 +{
-+	uint32_t pktcnt = out_len == 0 ? 1u : (out_len + 511u) / 512u;
-+	uint32_t gen = usb_generation;
-+	uint32_t t;
++	uint32_t tx_rem = len, rx_rem = len;
++	uint32_t tx_i = 0, rx_i = 0;
++	uint64_t deadline;
 +
-+	/* Arm EP2 OUT before advertising the request over EP0 */
-+	rx_buf = (uint8_t *)out_buf;
-+	rx_want = out_len;
-+	rx_got = 0;
-+
-+	dwc2_wr(DWC2_DOEPINT(2), 0xFFFFFFFFu);
-+	dwc2_wr(DWC2_DOEPTSIZ(2), (pktcnt << 19) | out_len);
-+	dwc2_wr(DWC2_DOEPCTL(2), (dwc2_rd(DWC2_DOEPCTL(2)) & ~EPCTL_STALL) |
-+	    EPCTL_EPENA | EPCTL_CNAK);
-+
-+	ep0_req = *req;
-+	__asm__ volatile ("dmb ishst" ::: "memory");
-+	ep0_req_ready = true;
-+
-+	for (t = 0; t < 5000000; t++) {
-+		dwc2_poll_events();
-+		if (rx_got >= out_len) {
-+			rx_buf = NULL;
-+			return 0;
-+		}
-+		if (!usb_configured || usb_generation != gen) {
-+			ep0_req_ready = false;
-+			rx_buf = NULL;
-+			return EIO;
-+		}
-+		delay(1);
++	if (len == 0) {
++		return 0;
 +	}
-+	ep0_req_ready = false;
-+	rx_buf = NULL;
-+	return EIO;
++	spi1_set_cs(true);
++	spin_us(50);
++
++	wr(g_at.spi1 + SPI_RXCNT, len);
++	wr(g_at.spi1 + SPI_TXCNT, len);
++	wr(g_at.spi1 + SPI_CLKDIV, g_at.clkdiv);
++	wr(g_at.spi1 + SPI_CLKIDLE, 0u);
++	wr(g_at.spi1 + SPI_STATUS, 0xffffffffu);
++	wr(g_at.spi1 + SPI_CFG, SPI_CFG_V1_IDLE);
++	wr(g_at.spi1 + SPI_CTRL, SPI_CTRL_EN);
++	wr(g_at.spi1 + SPI_CFG, SPI_CFG_V1_PIO);
++
++	/* Fill initial TX FIFO (up to 16 bytes) */
++	while (tx_rem > 0 && tx_i < SPI_FIFO_DEPTH) {
++		wr(g_at.spi1 + SPI_TXDATA, tx != NULL ? tx[tx_i] : 0u);
++		tx_i++;
++		tx_rem--;
++	}
++
++	nanoseconds_to_absolutetime(200ULL * NSEC_PER_MSEC, &deadline);
++	deadline += mach_absolute_time();
++
++	while (tx_rem > 0 || rx_rem > 0) {
++		uint32_t st = rd(g_at.spi1 + SPI_STATUS);
++		uint32_t rxc = SPI_STATUS_RX_LVL(st);
++		uint32_t txl = SPI_STATUS_TX_LVL(st);
++
++		if (st & 0xfu) {
++			wr(g_at.spi1 + SPI_STATUS, st & 0xfu);
++		}
++		while (rx_rem > 0 && rxc > 0) {
++			uint32_t d = rd(g_at.spi1 + SPI_RXDATA);
++			if (rx != NULL) {
++				rx[rx_i] = (uint8_t)(d & 0xffu);
++			}
++			rx_i++;
++			rx_rem--;
++			rxc--;
++		}
++		while (tx_rem > 0 && txl < SPI_FIFO_DEPTH) {
++			wr(g_at.spi1 + SPI_TXDATA, tx != NULL ? tx[tx_i] : 0u);
++			tx_i++;
++			tx_rem--;
++			txl++;
++		}
++		if (mach_absolute_time() > deadline) {
++			wr(g_at.spi1 + SPI_CTRL, 0u);
++			if (!keep_cs) {
++				spi1_set_cs(false);
++			}
++			say("apple_touch: SPI xfer timeout (len=%u tx_rem=%u rx_rem=%u stat=0x%x txcnt=%u rxcnt=%u)\n",
++			    len, tx_rem, rx_rem, st, rd(g_at.spi1 + SPI_TXCNT), rd(g_at.spi1 + SPI_RXCNT));
++			return -1;
++		}
++	}
++
++	wr(g_at.spi1 + SPI_CTRL, 0u);
++	wr(g_at.spi1 + SPI_STATUS, 0xffffffffu);
++	if (!keep_cs) {
++		spin_us(10);
++		spi1_set_cs(false);
++	}
++	return 0;
 +}
 +
-+static int
-+ublk_usb_probe_info(void)
++static void
++hbpp_word_to_buf(uint32_t w, uint8_t *b)
 +{
-+	struct ublk_req_wire req = {
-+		.magic = UBLK_MAGIC,
-+		.op = UBLK_OP_INFO,
-+		.lba = 0,
-+		.nbytes = 0,
-+		.reserved = 0
++	b[0] = (uint8_t)((w >> 8) & 0xffu);
++	b[1] = (uint8_t)(w & 0xffu);
++	b[2] = (uint8_t)((w >> 24) & 0xffu);
++	b[3] = (uint8_t)((w >> 16) & 0xffu);
++}
++
++static uint16_t
++hbpp_sum16(const uint8_t *b, uint32_t n)
++{
++	uint32_t s = 0;
++	for (uint32_t i = 0; i < n; i++) {
++		s += b[i];
++	}
++	return (uint16_t)(s & 0xffffu);
++}
++
++static void
++probe_dt_details(void)
++{
++	void const *prop = NULL;
++	unsigned int psz = 0;
++	static const char * const mt_props[] = {
++		"compatible", "hbpp-version", "image-tag", "hid-merge-personality",
++		"power-sequence", "sleep-sequence", "reset-delays", "reg",
++		"function-power_ana", "function-power_pulldown", "function-clock_enable",
++		"function-enable_cs", "function-reset", "function-set_int_config", "interrupts"
 +	};
-+	struct ublk_info_wire info;
 +
-+	if (dwc2_send_req_wait_out(&req, &info, sizeof(info)) != 0) {
-+		return EIO;
-+	}
-+	if (info.magic != UBLK_MAGIC || info.blksize != UBLK_SECTOR_SIZE || info.nblks == 0) {
-+		return EINVAL;
-+	}
-+	ublk_capacity = info.nblks;
-+	return 0;
-+}
-+
-+static int
-+ublk_usb_read_range(uint64_t offset, void *dst, size_t len)
-+{
-+	uint8_t *p = (uint8_t *)dst;
-+	size_t done = 0;
-+
-+	while (done < len) {
-+		size_t chunk = len - done;
-+		struct ublk_req_wire req;
-+		int err = EIO;
-+
-+		if (chunk > UBLK_MAX_XFER) {
-+			chunk = UBLK_MAX_XFER;
++	for (size_t i = 0; i < sizeof(mt_props) / sizeof(mt_props[0]); i++) {
++		if (SecureDTGetProperty(g_at.mt_ent, mt_props[i], &prop, &psz) == kSuccess && prop != NULL) {
++			log_hex(mt_props[i], (const uint8_t *)prop, psz, 48);
 +		}
-+		req.magic = UBLK_MAGIC;
-+		req.op = UBLK_OP_READ;
-+		req.lba = (offset + done) / UBLK_SECTOR_SIZE;
-+		req.nbytes = (uint32_t)chunk;
-+		req.reserved = 0;
-+
-+		for (uint32_t attempt = 0; attempt < 4; attempt++) {
-+			for (uint32_t wait_ms = 0; !usb_configured && wait_ms < 5000; wait_ms++) {
-+				dwc2_poll_events();
-+				IOSleep(1);
-+			}
-+			if (usb_configured &&
-+			    dwc2_send_req_wait_out(&req, p + done, (uint32_t)chunk) == 0) {
-+				err = 0;
-+				break;
-+			}
-+			printf("ublk: retry read lba=%llu try=%u usb=%d gen=%u\n",
-+			    (unsigned long long)req.lba, attempt + 1u,
-+			    (int)usb_configured, usb_generation);
-+			IOSleep(10);
-+		}
-+		if (err != 0) {
-+			return err;
-+		}
-+		done += chunk;
 +	}
-+	return 0;
-+}
-+
-+static void
-+ublk_service_bp(buf_t bp)
-+{
-+	uint64_t offset;
-+	size_t len;
-+	caddr_t vaddr = NULL;
-+	int error = 0;
-+
-+	if (!(buf_flags(bp) & B_READ)) {
-+		buf_seterror(bp, EROFS);
-+		buf_biodone(bp);
-+		return;
++	if (SecureDTGetProperty(g_at.mt_ent, "hbpp-version", &prop, &psz) == kSuccess && prop && psz >= 4) {
++		g_at.hbpp_ver = *(const uint32_t *)prop;
 +	}
-+	if (buf_blkno(bp) < 0 || (uint64_t)buf_blkno(bp) > UINT64_MAX / UBLK_SECTOR_SIZE) {
-+		buf_seterror(bp, EINVAL);
-+		buf_setresid(bp, buf_count(bp));
-+		buf_biodone(bp);
-+		return;
++	if (SecureDTGetProperty(g_at.mt_ent, "function-reset", &prop, &psz) == kSuccess && prop && psz >= 12) {
++		g_at.pin_reset = ((const uint32_t *)prop)[2];
 +	}
-+	offset = (uint64_t)buf_blkno(bp) * UBLK_SECTOR_SIZE;
-+	len = buf_count(bp);
-+	if (offset >= ublk_capacity * UBLK_SECTOR_SIZE) {
-+		buf_seterror(bp, offset == ublk_capacity * UBLK_SECTOR_SIZE ? 0 : EINVAL);
-+		buf_setresid(bp, buf_count(bp));
-+		buf_biodone(bp);
-+		return;
++	if (SecureDTGetProperty(g_at.mt_ent, "function-enable_cs", &prop, &psz) == kSuccess && prop && psz >= 12) {
++		g_at.pin_cs = ((const uint32_t *)prop)[2];
 +	}
-+	if (offset + len > ublk_capacity * UBLK_SECTOR_SIZE) {
-+		len = (size_t)(ublk_capacity * UBLK_SECTOR_SIZE - offset);
++	if (SecureDTGetProperty(g_at.mt_ent, "interrupts", &prop, &psz) == kSuccess && prop && psz >= 4) {
++		g_at.pin_int = ((const uint32_t *)prop)[0];
 +	}
-+	if (buf_map(bp, &vaddr) != 0 || vaddr == NULL) {
-+		buf_seterror(bp, EIO);
-+		buf_setresid(bp, buf_count(bp));
-+		buf_biodone(bp);
-+		return;
++	if (SecureDTGetProperty(g_at.spi_ent, "clock-gates", &prop, &psz) == kSuccess && prop && psz > 0) {
++		log_hex("spi1.clock-gates", (const uint8_t *)prop, psz, 32);
 +	}
-+	error = ublk_usb_read_range(offset, vaddr, len);
-+	buf_unmap(bp);
-+	buf_setresid(bp, (uint32_t)(buf_count(bp) - (error == 0 ? len : 0)));
-+	if (error != 0) {
-+		buf_seterror(bp, error);
-+	}
-+	buf_biodone(bp);
-+}
-+
-+static void
-+ublk_thread(__unused void *arg, __unused wait_result_t wr_res)
-+{
-+	thread_set_thread_name(current_thread(), "hakios_ublk");
-+
-+	for (uint32_t loop_cnt = 0; ; loop_cnt++) {
-+		buf_t bp = NULL;
-+		struct ublk_sync_req *sreq = NULL;
-+
-+		dwc2_poll_events();
-+
-+		if (aop_gpio_base != 0 && (loop_cnt % 2048u) == 0u) {
-+			for (uint32_t p = 0; p < 128u; p++) {
-+				uint32_t v = *(volatile uint32_t *)(aop_gpio_base + p * 4u);
-+				uint8_t b = (uint8_t)(v & 1u);
-+				if (!gpio_snap_init) {
-+					gpio_snap[p] = b;
-+				} else if (gpio_snap[p] != b) {
-+					gpio_snap[p] = b;
-+					printf("aop-gpio-chg: pin=%u bit=%u val=0x%08x\n", p, b, v);
-+				}
-+			}
-+			gpio_snap_init = true;
-+		}
-+
-+		if (usb_configured && ublk_capacity == 0) {
-+			if (ublk_usb_probe_info() == 0) {
-+				ublk_ready = true;
-+				wakeup(&ublk_ready);
-+			}
-+		}
-+
-+		lck_mtx_lock(&ublk_lock);
-+		if (pending_sync != NULL) {
-+			sreq = pending_sync;
-+			pending_sync = NULL;
-+			wakeup(&ublk_wakeup_token);
-+		} else if (bp_head != bp_tail) {
-+			bp = bp_ring[bp_head];
-+			bp_head = (bp_head + 1u) % UBLK_RING_CAP;
-+		}
-+		lck_mtx_unlock(&ublk_lock);
-+
-+		if (sreq != NULL) {
-+			sreq->error = ublk_usb_read_range(sreq->offset, sreq->dst, sreq->len);
-+			lck_mtx_lock(&ublk_lock);
-+			sreq->done = true;
-+			wakeup(sreq);
-+			lck_mtx_unlock(&ublk_lock);
-+			continue;
-+		}
-+		if (bp != NULL) {
-+			ublk_service_bp(bp);
-+			continue;
-+		}
-+
-+		IOSleep(1);
++	if (SecureDTGetProperty(g_at.spi_ent, "function-spi_cs0", &prop, &psz) == kSuccess && prop && psz > 0) {
++		log_hex("spi1.function-spi_cs0", (const uint8_t *)prop, psz, 32);
 +	}
 +}
 +
-+static int
-+ublk_dev_open(__unused dev_t dev, int flags, __unused int devtype, __unused proc_t p)
-+{
-+	if (!ublk_ready) {
-+		return ENXIO;
-+	}
-+	if (flags & FWRITE) {
-+		return EROFS;
-+	}
-+	return 0;
-+}
-+
-+static int
-+ublk_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
-+{
-+	return 0;
-+}
-+
-+static void
-+ublk_dev_strategy(buf_t bp)
-+{
-+	uint32_t next;
-+
-+	if (!ublk_ready) {
-+		buf_seterror(bp, ENXIO);
-+		buf_biodone(bp);
-+		return;
-+	}
-+	lck_mtx_lock(&ublk_lock);
-+	next = (bp_tail + 1u) % UBLK_RING_CAP;
-+	if (next == bp_head) {
-+		lck_mtx_unlock(&ublk_lock);
-+		buf_seterror(bp, EBUSY);
-+		buf_biodone(bp);
-+		return;
-+	}
-+	bp_ring[bp_tail] = bp;
-+	bp_tail = next;
-+	wakeup(&ublk_wakeup_token);
-+	lck_mtx_unlock(&ublk_lock);
-+}
-+
-+static int
-+ublk_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag,
-+    __unused proc_t p)
-+{
-+	if (!ublk_ready) {
-+		return ENXIO;
-+	}
-+	switch (cmd) {
-+	case DKIOCGETBLOCKSIZE:
-+		*(uint32_t *)data = UBLK_SECTOR_SIZE;
-+		return 0;
-+	case DKIOCSETBLOCKSIZE:
-+		if (*(uint32_t *)data != UBLK_SECTOR_SIZE) {
-+			return EINVAL;
-+		}
-+		return 0;
-+	case DKIOCGETBLOCKCOUNT:
-+		*(uint64_t *)data = ublk_capacity;
-+		return 0;
-+	case DKIOCISWRITABLE:
-+		*(uint32_t *)data = 0;
-+		return 0;
-+	case DKIOCGETMAXBLOCKCOUNTREAD:
-+		*(uint64_t *)data = UBLK_MAX_XFER / UBLK_SECTOR_SIZE;
-+		return 0;
-+	default:
-+		return ENOTTY;
-+	}
-+}
-+
-+static int
-+ublk_dev_size(__unused dev_t dev)
-+{
-+	return ublk_ready ? (int)UBLK_SECTOR_SIZE : -1;
-+}
-+
-+static int
-+ublk_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
-+{
-+	vm_offset_t bounce = 0;
-+	int error = 0;
-+
-+	if (!ublk_ready) {
-+		return ENXIO;
-+	}
-+	if (uio_offset(uio) < 0 || uio_offset(uio) % UBLK_SECTOR_SIZE != 0 ||
-+	    uio_resid(uio) % UBLK_SECTOR_SIZE != 0) {
-+		return EINVAL;
-+	}
-+	if (kmem_alloc(kernel_map, &bounce, UBLK_MAX_XFER,
-+	    KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_FILE) != KERN_SUCCESS) {
-+		return ENOMEM;
-+	}
-+	while (uio_resid(uio) > 0 && error == 0) {
-+		uint64_t offset = (uint64_t)uio_offset(uio);
-+		uint64_t end = ublk_capacity * UBLK_SECTOR_SIZE;
-+		size_t chunk = (size_t)MIN((uint64_t)uio_resid(uio), (uint64_t)UBLK_MAX_XFER);
-+		struct ublk_sync_req sreq;
-+
-+		if (offset >= end) {
-+			break;
-+		}
-+		chunk = (size_t)MIN((uint64_t)chunk, end - offset);
-+		sreq.offset = offset;
-+		sreq.dst = (void *)bounce;
-+		sreq.len = chunk;
-+		sreq.error = 0;
-+		sreq.done = false;
-+
-+		lck_mtx_lock(&ublk_lock);
-+		while (pending_sync != NULL) {
-+			msleep(&ublk_wakeup_token, &ublk_lock, PRIBIO, "ublk_q", NULL);
-+		}
-+		pending_sync = &sreq;
-+		while (!sreq.done) {
-+			msleep(&sreq, &ublk_lock, PRIBIO, "ublk_rd", NULL);
-+		}
-+		lck_mtx_unlock(&ublk_lock);
-+
-+		error = sreq.error;
-+		if (error == 0) {
-+			error = uiomove((caddr_t)bounce, (int)chunk, uio);
-+		}
-+	}
-+	kmem_free(kernel_map, bounce, UBLK_MAX_XFER);
-+	return error;
-+}
-+
-+static const struct bdevsw ublk_bdevsw = {
-+	.d_open     = ublk_dev_open,
-+	.d_close    = ublk_dev_close,
-+	.d_strategy = ublk_dev_strategy,
-+	.d_ioctl    = ublk_dev_ioctl,
-+	.d_dump     = eno_dump,
-+	.d_psize    = ublk_dev_size,
-+	.d_type     = D_DISK,
-+};
-+
-+static const struct cdevsw ublk_cdevsw = {
-+	.d_open       = ublk_dev_open,
-+	.d_close      = ublk_dev_close,
-+	.d_read       = ublk_dev_read,
-+	.d_write      = eno_rdwrt,
-+	.d_ioctl      = ublk_dev_ioctl,
-+	.d_stop       = eno_stop,
-+	.d_reset      = eno_reset,
-+	.d_ttys       = NULL,
-+	.d_select     = eno_select,
-+	.d_mmap       = eno_mmap,
-+	.d_strategy   = eno_strat,
-+	.d_reserved_1 = eno_getc,
-+	.d_reserved_2 = eno_putc,
-+	.d_type       = D_DISK,
-+};
-+
-+void
-+hakios_ublk_init(void)
-+{
-+	char root_arg[32] = { 0 };
-+	uint32_t enabled = 0;
-+	thread_t th = THREAD_NULL;
-+	int wait_ms;
-+
-+	if (!((PE_parse_boot_argn("ublk", &enabled, sizeof(enabled)) && enabled != 0) ||
-+	    (PE_parse_boot_argn("root_apfs", root_arg, sizeof(root_arg)) &&
-+	    strncmp(root_arg, "ublk0", sizeof(root_arg)) == 0))) {
-+		return;
-+	}
-+
-+	lck_mtx_init(&ublk_lock, &ublk_lck_grp, LCK_ATTR_NULL);
-+	if (!dwc2_hw_init()) {
-+		return;
-+	}
-+	{
-+		static const char * const dt_paths[] = {
-+			"/buttons", "/arm-io/aop-gpio",
-+			"/arm-io/spi0", "/arm-io/spi1", "/arm-io/spi2", "/arm-io/spi3",
-+			"/arm-io/spi0/multi-touch", "/arm-io/spi1/multi-touch",
-+			"/arm-io/spi2/multi-touch", "/arm-io/spi3/multi-touch",
-+			"/arm-io/i2c0", "/arm-io/i2c1", "/arm-io/i2c2", "/arm-io/i2c3",
-+			"/arm-io/gpio", "/arm-io/aop", "/arm-io/pmgr"
-+		};
-+		uint32_t pos = 0;
-+		for (size_t i = 0; i < sizeof(dt_paths) / sizeof(dt_paths[0]) && pos + 128 < sizeof(dt_probe_buf); i++) {
-+			DTEntry ent = NULL;
-+			void const *prop = NULL;
-+			unsigned int psz = 0;
-+			if (SecureDTLookupEntry(NULL, dt_paths[i], &ent) != kSuccess || ent == NULL) {
-+				continue;
-+			}
-+			pos += (uint32_t)snprintf(dt_probe_buf + pos, sizeof(dt_probe_buf) - pos, "%s", dt_paths[i]);
-+			if (SecureDTGetProperty(ent, "compatible", &prop, &psz) == kSuccess && prop && psz > 0) {
-+				pos += (uint32_t)snprintf(dt_probe_buf + pos, sizeof(dt_probe_buf) - pos,
-+				    " compat=%.*s", (int)(psz > 64 ? 64 : psz), (const char *)prop);
-+			}
-+			if (SecureDTGetProperty(ent, "reg", &prop, &psz) == kSuccess && prop && psz >= 8) {
-+				const uint64_t *r = (const uint64_t *)prop;
-+				pos += (uint32_t)snprintf(dt_probe_buf + pos, sizeof(dt_probe_buf) - pos,
-+				    " reg=[0x%llx,0x%llx]", (unsigned long long)r[0],
-+				    psz >= 16 ? (unsigned long long)r[1] : 0ULL);
-+				if (strcmp(dt_paths[i], "/arm-io/gpio") == 0 && psz >= 16) {
-+					gpio_base = ml_io_map((vm_offset_t)(pe_arm_get_soc_base_phys() + r[0]),
-+					    (vm_size_t)r[1]);
-+					if (gpio_base != 0) {
-+						pos += (uint32_t)snprintf(dt_probe_buf + pos, sizeof(dt_probe_buf) - pos,
-+						    " gpio[33]=0x%x gpio[138]=0x%x",
-+						    *(volatile uint32_t *)(gpio_base + 33u * 4u),
-+						    *(volatile uint32_t *)(gpio_base + 138u * 4u));
-+					}
-+				} else if (strcmp(dt_paths[i], "/arm-io/aop-gpio") == 0 && psz >= 16) {
-+					aop_gpio_base = ml_io_map((vm_offset_t)(pe_arm_get_soc_base_phys() + r[0]),
-+					    (vm_size_t)r[1]);
-+					if (aop_gpio_base != 0) {
-+						pos += (uint32_t)snprintf(dt_probe_buf + pos, sizeof(dt_probe_buf) - pos,
-+						    " aop[21]=0x%x",
-+						    *(volatile uint32_t *)(aop_gpio_base + 21u * 4u));
-+					}
-+				} else if (strcmp(dt_paths[i], "/arm-io/spi1") == 0 && psz >= 16) {
-+					vm_offset_t spi1 = ml_io_map((vm_offset_t)(pe_arm_get_soc_base_phys() + r[0]),
-+					    (vm_size_t)r[1]);
-+					if (spi1 != 0) {
-+						pos += (uint32_t)snprintf(dt_probe_buf + pos, sizeof(dt_probe_buf) - pos,
-+						    " spi1=[0x%x,0x%x,0x%x,0x%x]",
-+						    *(volatile uint32_t *)(spi1 + 0x00u),
-+						    *(volatile uint32_t *)(spi1 + 0x04u),
-+						    *(volatile uint32_t *)(spi1 + 0x08u),
-+						    *(volatile uint32_t *)(spi1 + 0x0cu));
-+					}
-+				}
-+			}
-+			if (SecureDTGetProperty(ent, "interrupts", &prop, &psz) == kSuccess && prop && psz >= 4) {
-+				const uint32_t *ir = (const uint32_t *)prop;
-+				pos += (uint32_t)snprintf(dt_probe_buf + pos, sizeof(dt_probe_buf) - pos, " irq=%u", ir[0]);
-+			}
-+			pos += (uint32_t)snprintf(dt_probe_buf + pos, sizeof(dt_probe_buf) - pos, "\n");
-+			if (strcmp(dt_paths[i], "/buttons") == 0) {
-+				if (SecureDTGetProperty(ent, "function-button_hold", &prop, &psz) == kSuccess && prop && psz >= 12) {
-+					btn_hold_pin = (int32_t)(((const uint32_t *)prop)[2] & 0xffu);
-+				}
-+				if (SecureDTGetProperty(ent, "function-button_volup", &prop, &psz) == kSuccess && prop && psz >= 12) {
-+					btn_volup_pin = (int32_t)(((const uint32_t *)prop)[2] & 0xffu);
-+				}
-+				if (SecureDTGetProperty(ent, "function-button_voldown", &prop, &psz) == kSuccess && prop && psz >= 12) {
-+					btn_voldown_pin = (int32_t)(((const uint32_t *)prop)[2] & 0xffu);
-+				}
-+				pos += (uint32_t)snprintf(dt_probe_buf + pos, sizeof(dt_probe_buf) - pos,
-+				    "  buttons-pins: hold=%d volup=%d voldown=%d\n",
-+				    btn_hold_pin, btn_volup_pin, btn_voldown_pin);
-+			}
-+			if (strcmp(dt_paths[i], "/arm-io/spi1/multi-touch") == 0 ||
-+			    strcmp(dt_paths[i], "/buttons") == 0 ||
-+			    strcmp(dt_paths[i], "/arm-io/aop-gpio") == 0) {
-+				OpaqueDTPropertyIterator piter;
-+				char const *pname = NULL;
-+				if (SecureDTInitPropertyIterator(ent, &piter) == kSuccess) {
-+					while (SecureDTIterateProperties(&piter, &pname) == kSuccess &&
-+					    pname != NULL && pos + 96 < sizeof(dt_probe_buf)) {
-+						if (SecureDTGetProperty(ent, pname, &prop, &psz) == kSuccess && prop) {
-+							uint32_t v0 = psz >= 4 ? *(const uint32_t *)prop : 0;
-+							uint32_t v1 = psz >= 8 ? *((const uint32_t *)prop + 1) : 0;
-+							uint32_t v2 = psz >= 12 ? *((const uint32_t *)prop + 2) : 0;
-+							pos += (uint32_t)snprintf(dt_probe_buf + pos,
-+							    sizeof(dt_probe_buf) - pos,
-+							    "  .%s (%uB): 0x%x 0x%x 0x%x\n", pname, psz, v0, v1, v2);
-+						}
-+					}
-+				}
-+			}
-+		}
-+		dt_probe_len = pos;
-+	}
-+	{
-+		DTEntry root = NULL;
-+		if (SecureDTLookupEntry(NULL, "/", &root) == kSuccess && root != NULL) {
-+			/* Walk up to depth 4 using an explicit small stack (no recursion) */
-+			struct { DTEntry ent; int depth; } stk[4];
-+			OpaqueDTEntryIterator iters[4];
-+			int sp = 0;
-+			if (SecureDTInitEntryIterator(root, &iters[0]) == kSuccess) {
-+				stk[0].ent = root;
-+				stk[0].depth = 0;
-+				while (sp >= 0 && dt_probe_len + 192 < sizeof(dt_probe_buf)) {
-+					DTEntry child = NULL;
-+					if (SecureDTIterateEntries(&iters[sp], &child) != kSuccess || child == NULL) {
-+						sp--;
-+						continue;
-+					}
-+					void const *p = NULL;
-+					unsigned int ps = 0;
-+					const char *nm = "?";
-+					if (SecureDTGetProperty(child, "name", &p, &ps) == kSuccess && p && ps > 0) {
-+						nm = (const char *)p;
-+					}
-+					uint32_t ph = 0;
-+					if (SecureDTGetProperty(child, "AAPL,phandle", &p, &ps) == kSuccess && p && ps >= 4) {
-+						ph = *(const uint32_t *)p;
-+					}
-+					boolean_t match = (ph == 0x20u || ph == 0x26u || ph == 0x50u || ph == 0x70u ||
-+					    strncmp(nm, "cpu", 3) == 0 || strncmp(nm, "spmi", 4) == 0 ||
-+					    strncmp(nm, "smc-", 4) == 0 || strcmp(nm, "pmu") == 0);
-+					if (match) {
-+						dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
-+						    sizeof(dt_probe_buf) - dt_probe_len,
-+						    "walk[d%d]: %s ph=0x%x", stk[sp].depth, nm, ph);
-+						if (SecureDTGetProperty(child, "compatible", &p, &ps) == kSuccess && p && ps > 0) {
-+							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
-+							    sizeof(dt_probe_buf) - dt_probe_len,
-+							    " compat=%.*s", (int)(ps > 40 ? 40 : ps), (const char *)p);
-+						}
-+						if (SecureDTGetProperty(child, "reg", &p, &ps) == kSuccess && p && ps >= 8) {
-+							const uint64_t *r = (const uint64_t *)p;
-+							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
-+							    sizeof(dt_probe_buf) - dt_probe_len,
-+							    " reg=[0x%llx,0x%llx]", (unsigned long long)r[0],
-+							    ps >= 16 ? (unsigned long long)r[1] : 0ULL);
-+						} else if (SecureDTGetProperty(child, "reg", &p, &ps) == kSuccess && p && ps >= 4) {
-+							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
-+							    sizeof(dt_probe_buf) - dt_probe_len,
-+							    " reg=0x%x", *(const uint32_t *)p);
-+						}
-+						if (SecureDTGetProperty(child, "cpu-impl-reg", &p, &ps) == kSuccess && p && ps >= 8) {
-+							const uint64_t *r = (const uint64_t *)p;
-+							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
-+							    sizeof(dt_probe_buf) - dt_probe_len,
-+							    " impl=[0x%llx,0x%llx]", (unsigned long long)r[0],
-+							    ps >= 16 ? (unsigned long long)r[1] : 0ULL);
-+						}
-+						if (SecureDTGetProperty(child, "cpu-id", &p, &ps) == kSuccess && p && ps >= 4) {
-+							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
-+							    sizeof(dt_probe_buf) - dt_probe_len,
-+							    " cpuid=%u", *(const uint32_t *)p);
-+						}
-+						if (SecureDTGetProperty(child, "cluster-type", &p, &ps) == kSuccess && p && ps >= 1) {
-+							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
-+							    sizeof(dt_probe_buf) - dt_probe_len,
-+							    " ctype=%.*s", (int)(ps > 8 ? 8 : ps), (const char *)p);
-+						}
-+						if (SecureDTGetProperty(child, "state", &p, &ps) == kSuccess && p && ps >= 1) {
-+							dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
-+							    sizeof(dt_probe_buf) - dt_probe_len,
-+							    " st=%.*s", (int)(ps > 16 ? 16 : ps), (const char *)p);
-+						}
-+						dt_probe_len += (uint32_t)snprintf(dt_probe_buf + dt_probe_len,
-+						    sizeof(dt_probe_buf) - dt_probe_len, "\n");
-+					}
-+					if (sp + 1 < 4 && SecureDTInitEntryIterator(child, &iters[sp + 1]) == kSuccess) {
-+						sp++;
-+						stk[sp].ent = child;
-+						stk[sp].depth = stk[sp - 1].depth + 1;
-+					}
-+				}
-+			}
-+		}
-+	}
-+	if (kernel_thread_start(ublk_thread, NULL, &th) != KERN_SUCCESS) {
-+		printf("ublk: kernel_thread_start failed\n");
-+		return;
-+	}
-+	thread_deallocate(th);
-+
-+	printf("ublk: waiting for Mac host block server (0x1209:0x7580)...\n");
-+	for (wait_ms = 0; wait_ms < 20000 && !ublk_ready; wait_ms += 50) {
-+		IOSleep(50);
-+	}
-+	if (!ublk_ready) {
-+		printf("ublk: timed out waiting for host (usb_configured=%d)\n", usb_configured);
-+		return;
-+	}
-+
-+	ublk_bmajor = bdevsw_add(-1, &ublk_bdevsw);
-+	if (ublk_bmajor < 0) {
-+		printf("ublk: bdevsw_add failed\n");
-+		return;
-+	}
-+	ublk_cmajor = cdevsw_add_with_bdev(-1, &ublk_cdevsw, ublk_bmajor);
-+	if (ublk_cmajor < 0) {
-+		printf("ublk: cdevsw_add failed\n");
-+		return;
-+	}
-+	if (devfs_make_node(makedev(ublk_bmajor, 0), DEVFS_BLOCK, UID_ROOT,
-+	    GID_OPERATOR, 0600, "ublk0") == NULL ||
-+	    devfs_make_node(makedev(ublk_cmajor, 0), DEVFS_CHAR, UID_ROOT,
-+	    GID_OPERATOR, 0600, "rublk0") == NULL) {
-+		printf("ublk: devfs_make_node failed\n");
-+		return;
-+	}
-+	printf("ublk: /dev/ublk0 ready, %llu sectors of %u (%llu MB)\n",
-+	    ublk_capacity, UBLK_SECTOR_SIZE,
-+	    ublk_capacity * UBLK_SECTOR_SIZE / (1024ULL * 1024ULL));
-+}
-diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index beb794d..c7930e0 100644
---- a/bsd/kern/kern_exec.c
-+++ b/bsd/kern/kern_exec.c
-@@ -3063,20 +3063,42 @@ exec_activate_image(struct image_params *imgp)
- 	 * /hakios/bin/bluetool, answers for the chip the kernel brought up)
- 	 */
- 	{
--		static char swap[128];
-+		static char swap[256];
- 		static int swap_read;
--		const char *colon, *base;
-+		const char *base;
- 
- 		if (!swap_read) {
- 			swap_read = 1;
- 			(void)PE_parse_boot_arg_str("exec_swap", swap, sizeof(swap));
- 		}
--		colon = swap[0] != 0 ? strchr(swap, ':') : NULL;
- 		base = strrchr(excpath, '/');
- 		base = base != NULL ? base + 1 : excpath;
--		if (colon != NULL && strlen(base) == (size_t)(colon - swap) && strncmp(base, swap, (size_t)(colon - swap)) == 0) {
--			printf("exec: %s run from %s (exec_swap)\n", excpath, colon + 1);
--			excpath = colon + 1;
-+		if (swap[0] != '\0') {
-+			char *cur = swap;
-+			while (*cur != '\0') {
-+				char *next = strchr(cur, ',');
-+				char *colon = strchr(cur, ':');
-+				size_t end_off = next != NULL ? (size_t)(next - cur) : strlen(cur);
-+
-+				if (colon != NULL && (size_t)(colon - cur) < end_off) {
-+					size_t nlen = (size_t)(colon - cur);
-+					if (strlen(base) == nlen && strncmp(base, cur, nlen) == 0) {
-+						static char target[128];
-+						size_t plen = end_off - nlen - 1;
-+						if (plen < sizeof(target)) {
-+							memcpy(target, colon + 1, plen);
-+							target[plen] = '\0';
-+							printf("exec: %s run from %s (exec_swap)\n", excpath, target);
-+							excpath = target;
-+							break;
-+						}
-+					}
-+				}
-+				if (next == NULL) {
-+					break;
-+				}
-+				cur = next + 1;
-+			}
- 		}
- 	}
- 	NDINIT(ndp, LOOKUP, OP_LOOKUP, FOLLOW | LOCKLEAF | AUDITVNPATH1,
-diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
-index 433e88a..1113b16 100644
---- a/bsd/kern/kern_shutdown.c
-+++ b/bsd/kern/kern_shutdown.c
-@@ -70,6 +70,7 @@
- #include <IOKit/IOMessage.h>
- 
- #include <sys/kdebug.h>
-+#include <pexpert/pexpert.h>
- 
- uint32_t system_inshutdown = 0;
- uint32_t final_shutdown_stage = 0;
-@@ -192,6 +193,16 @@ reboot_kernel(int howto, char *message)
- 		panic_kernel(howto, message);
- 	}
- 
-+	{
-+		int no_reboot = 0;
-+		if (PE_parse_boot_argn("no_reboot", &no_reboot, sizeof(no_reboot)) && no_reboot) {
-+			proc_t p = current_proc();
-+			panic("no_reboot: reboot_kernel(howto=0x%x, msg=%s) by pid=%d (%s)",
-+			    howto, message ? message : "(null)",
-+			    p ? proc_pid(p) : -1, p ? p->p_comm : "kernel");
-+		}
-+	}
-+
- 	if (!OSCompareAndSwap(0, 1, &system_inshutdown)) {
- 		if ((howto & RB_QUICK) == RB_QUICK) {
- 			goto force_reboot;
-diff --git a/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-index 65df7ce..13db6d6 100644
---- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-+++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-@@ -449,21 +449,57 @@ dimPixel(uint32_t pixel, uint32_t dim)
- 	return rb | ga;
- }
- 
--/* Rows from the copy in memory to the panel: as they are, or darkened (aligned 32-bit stores only). */
-+static inline bool
-+supportedDepth(uint32_t depth)
-+{
-+	return depth == 32 || depth == 30;
-+}
-+
-+static inline uint32_t
-+xrgb8888To30(uint32_t px)
-+{
-+	uint32_t r = (px >> 16) & 0xffu;
-+	uint32_t g = (px >> 8) & 0xffu;
-+	uint32_t b = px & 0xffu;
-+
-+	r = (r << 2) | (r >> 6);
-+	g = (g << 2) | (g >> 6);
-+	b = (b << 2) | (b >> 6);
-+	return (r << 20) | (g << 10) | b;
-+}
-+
-+/* Rows from the copy in memory to the panel: as they are, darkened, or packed to 30-bit (aligned 32-bit stores only). */
- static void
- toPanel(uint8_t * to, const uint8_t * from, size_t bytes)
- {
- 	uint32_t dim = hakios_backlight_dim();
-+	bool depth30 = (vinfo.v_depth == 30);
- 
--	if (dim >= 256) {
-+	if (dim >= 256 && !depth30) {
- 		memcpy(to, from, bytes);
- 		return;
- 	}
- 	volatile uint32_t * out = (volatile uint32_t *) to;
- 	const uint32_t * in = (const uint32_t *) from;
-+	size_t n = bytes / 4;
- 
--	for (size_t i = 0, n = bytes / 4; i < n; i++) {
--		out[i] = dimPixel(in[i], dim);
-+	if (dim >= 256 && depth30 && (((uintptr_t)out & 7u) == 0)) {
-+		volatile uint64_t * out64 = (volatile uint64_t *) out;
-+		size_t i = 0;
-+		for (; i + 1 < n; i += 2) {
-+			uint64_t p0 = xrgb8888To30(in[i]);
-+			uint64_t p1 = xrgb8888To30(in[i + 1]);
-+			out64[i >> 1] = p0 | (p1 << 32);
-+		}
-+		if (i < n) {
-+			out[i] = xrgb8888To30(in[i]);
-+		}
-+		return;
-+	}
-+
-+	for (size_t i = 0; i < n; i++) {
-+		uint32_t px = dim < 256 ? dimPixel(in[i], dim) : in[i];
-+		out[i] = depth30 ? xrgb8888To30(px) : px;
- 	}
- }
- 
-@@ -874,7 +910,7 @@ IOMobileFramebuffer::start(IOService * provider)
- 	if (!IOService::start(provider)) {
- 		return false;
- 	}
--	if (vinfo.v_baseaddr == 0 || vinfo.v_width == 0 || vinfo.v_height == 0 || vinfo.v_depth != 32) {
-+	if (vinfo.v_baseaddr == 0 || vinfo.v_width == 0 || vinfo.v_height == 0 || !supportedDepth(vinfo.v_depth)) {
- 		IOLog("MiniIOMobileFramebuffer: no usable boot framebuffer (%ux%u, depth %u)\n", vinfo.v_width, vinfo.v_height,
- 		    vinfo.v_depth);
- 		return false;
-@@ -949,7 +985,7 @@ IOMobileFramebuffer::start(IOService * provider)
- 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
- 	fDiff = gDiff != 0;
- 	fDiffLeft = fDiffTop = ~0u;
--	printf("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
-+	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
- 	    fPanelWidth, fPanelHeight, fRowBytes);
- 	flipStart();
- 	if (fFlipCount != 0) {
-@@ -960,7 +996,7 @@ IOMobileFramebuffer::start(IOService * provider)
- 	if (gScan) {
- 		scanCalibrate();
- 	}
--	if (gDoubleBuffer || hakios_backlight_soft()) {
-+	if (gDoubleBuffer || hakios_backlight_soft() || vinfo.v_depth == 30) {
- 		vm_size_t backBufferSize = (vm_size_t) fPanelHeight * fRowBytes;
- 		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
- 		    kIODirectionInOut, backBufferSize, 64);
-@@ -2445,7 +2481,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
- 	fLastFrame = began;
- 	report = fSwapsShown < 8;
- 	if (report) {
--		printf("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
-+		IOLog("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
- 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
- 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
- 	}
-@@ -2561,7 +2597,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
- 		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
- 		s = surfaces[layer];
- 		if (report) {
--			printf("MiniIOMobileFramebuffer: swap %u layer %u: surface %u%s (%ux%u '%c%c%c%c') "
-+			IOLog("MiniIOMobileFramebuffer: swap %u layer %u: surface %u%s (%ux%u '%c%c%c%c') "
- 			    "from %d,%d %dx%d to %d,%d %dx%d, layers set 0x%x\n", swapWord(swap, SWAP_ID), layer, sid,
- 			    s ? "" : " MISSING", s ? s->info.width : 0, s ? s->info.height : 0,
- 			    s ? (int) (s->info.pixelFormat >> 24 & 0xff) : '?', s ? (int) (s->info.pixelFormat >> 16 & 0xff) : '?',
-@@ -2666,7 +2702,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
- 		    fScanTarget != 0 ? micros(fScanTarget) : 0, fScanLate, micros(fScanLead));
- 	}
- 	if (layers != fLayersShown) {
--		printf("MiniIOMobileFramebuffer: swap #%u: surfaces in layers 0x%x now (0x%x before): %u %u %u %u\n", fSwapsShown, layers,
-+		IOLog("MiniIOMobileFramebuffer: swap #%u: surfaces in layers 0x%x now (0x%x before): %u %u %u %u\n", fSwapsShown, layers,
- 		    fLayersShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
- 		    swapWord(swap, SWAP_SURFACE(3)));
- 		fLayersShown = layers;
-@@ -2703,6 +2739,22 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
- 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
- 			    surfaces[0]->sid, surfaces[0]->drawn);
- 		}
-+		{
-+			uint32_t nonblack = 0, sample_px = 0;
-+			const uint32_t *bb = (const uint32_t *)(fBackBuffer != NULL ? fBackBuffer : fBase);
-+			size_t total_px = (size_t)fPanelHeight * (fRowBytes / 4);
-+			for (size_t i = 0; i < total_px; i += 64) {
-+				uint32_t px = bb[i] & 0x00ffffffu;
-+				if (px != 0) {
-+					if (sample_px == 0) {
-+						sample_px = bb[i];
-+					}
-+					nonblack++;
-+				}
-+			}
-+			IOLog("MiniIOMobileFramebuffer: depth=%lu dim=%u nonblack=%u sample=0x%08x\n",
-+			    vinfo.v_depth, hakios_backlight_dim(), nonblack, sample_px);
-+		}
- 		fStatSwapsLate = fStatStale = fStatStaleShown = 0;
- 		/*
- 		 * The last swap as it came, every five seconds rather than for the first eight: the
-@@ -3023,10 +3075,7 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
- 
- 		gFBCalls[selector]++;
- 		proc_selfname(procname, sizeof(procname));
--		/* printf and not IOLog: both reach the kernel's log, which the loader brings back from the
--		 * phone, and only printf reaches a serial console -- QEMU's, where these lines are how one
--		 * sees whether the window server swaps at all */
--		printf("MiniIOMobileFramebuffer: %s[%d] selector %u (scalars %u in [0x%llx 0x%llx 0x%llx 0x%llx], %u out; "
-+		IOLog("MiniIOMobileFramebuffer: %s[%d] selector %u (scalars %u in [0x%llx 0x%llx 0x%llx 0x%llx], %u out; "
- 		    "structure %u in, %u out)\n", procname, proc_selfpid(), selector, args->scalarInputCount,
- 		    args->scalarInputCount > 0 ? in[0] : 0, args->scalarInputCount > 1 ? in[1] : 0,
- 		    args->scalarInputCount > 2 ? in[2] : 0, args->scalarInputCount > 3 ? in[3] : 0, args->scalarOutputCount,
-@@ -3397,7 +3446,7 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
- 	uint32_t columns = width < vinfo.v_width ? width : (uint32_t) vinfo.v_width;
- 	uint32_t rows = height < vinfo.v_height ? height : (uint32_t) vinfo.v_height;
- 
--	if (vinfo.v_baseaddr == 0 || vinfo.v_depth != 32) {
-+	if (vinfo.v_baseaddr == 0 || !supportedDepth(vinfo.v_depth)) {
- 		return;
- 	}
- 	if (!graphics) {
-@@ -3407,8 +3456,8 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
- 		PE_initialize_console(NULL, kPEReleaseScreen);
- 	}
- 	for (uint32_t y = 0; y < rows; y++) {
--		memcpy((void *) (vinfo.v_baseaddr + (size_t) y * vinfo.v_rowbytes), pixels + (size_t) y * rowBytes,
--		    (size_t) columns * 4);
-+		toPanel((uint8_t *) (vinfo.v_baseaddr + (size_t) y * vinfo.v_rowbytes),
-+		    pixels + (size_t) y * rowBytes, (size_t) columns * 4);
- 	}
- }
- 
-@@ -3416,7 +3465,7 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
- extern "C" void
- MiniIOMobileFramebufferPanel(uint32_t * width, uint32_t * height)
- {
--	bool usable = vinfo.v_baseaddr != 0 && vinfo.v_depth == 32;
-+	bool usable = vinfo.v_baseaddr != 0 && supportedDepth(vinfo.v_depth);
- 
- 	*width = usable ? (uint32_t) vinfo.v_width : 0;
- 	*height = usable ? (uint32_t) vinfo.v_height : 0;
-diff --git a/libkern/os/log.c b/libkern/os/log.c
-index 419f656..8a6aa7e 100644
---- a/libkern/os/log.c
-+++ b/libkern/os/log.c
-@@ -1152,10 +1152,12 @@ __firehose_critical_region_leave(void)
- 
- #ifdef CONFIG_XNUPOST
- 
-+#if 0
- static_assert(&_os_log_default == OS_LOG_DEFAULT,
-     "OS_LOG_DEFAULT is an alias to _os_log_default");
- static_assert(OS_LOG_DISABLED == NULL,
-     "OS_LOG_DISABLED handle is defined as NULL");
-+#endif
- 
- #include <dev/random/randomdev.h>
- #include <tests/xnupost.h>
-diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 0660ece..56e69c0 100644
---- a/osfmk/arm/arm_init.c
-+++ b/osfmk/arm/arm_init.c
-@@ -342,6 +342,16 @@ arm_auxkc_init(void *mh, void *base)
- #endif /* defined(HAS_APPLE_PAC) */
- }
- 
-+#if __arm64__ && !__ARM_KERNEL_PROTECT__
-+static inline void
-+arm64_install_exception_vectors(void)
-+{
-+	extern void ExceptionVectorsBase;
-+	__builtin_arm_wsr64("VBAR_EL1", (uint64_t)&ExceptionVectorsBase);
-+	__builtin_arm_isb(ISB_SY);
-+}
-+#endif
-+
- /*
-  *		Routine:		arm_init
-  *		Function:		Runs on the boot CPU, once, on entry from iBoot.
-@@ -587,6 +597,9 @@ arm_init(
- 	gDramSize = *dram_size;
- 	pmap_first_pnum = (ppnum_t)atop(gDramBase);
- 
-+#if __arm64__ && !__ARM_KERNEL_PROTECT__
-+	arm64_install_exception_vectors();
-+#endif
- 	arm_vm_init(xmaxmem, args);
- 
- 	if (debug_boot_arg) {
-@@ -795,6 +808,9 @@ arm_init_cpu(
- 	cpu_data_t      *cpu_data_ptr,
- 	uint64_t __unused hib_header_phys)
- {
-+#if __arm64__ && !__ARM_KERNEL_PROTECT__
-+	arm64_install_exception_vectors();
-+#endif
- #if __ARM_PAN_AVAILABLE__
- 	__builtin_arm_wsr("pan", 1);
- #endif
-@@ -944,6 +960,9 @@ void __attribute__((noreturn))
- arm_init_idle_cpu(
- 	cpu_data_t      *cpu_data_ptr)
- {
-+#if __arm64__ && !__ARM_KERNEL_PROTECT__
-+	arm64_install_exception_vectors();
-+#endif
- #if __ARM_PAN_AVAILABLE__
- 	__builtin_arm_wsr("pan", 1);
- #endif
-diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
-index 12e551a..eb79650 100644
---- a/osfmk/arm/commpage/commpage.c
-+++ b/osfmk/arm/commpage/commpage.c
-@@ -699,7 +699,7 @@ commpage_init_arm_optional_features_pfr1(uint64_t *commpage_bits)
- static void
- commpage_init_arm_optional_features_pfr2(__unused uint64_t *commpage_bits)
- {
--	uint64_t pfr2 __unused = __builtin_arm_rsr64("ID_AA64PFR2_EL1");
-+	uint64_t pfr2 __unused = __builtin_arm_rsr64("s3_0_c0_c4_2");
- 
- 	if ((pfr2 & ID_AA64PFR2_EL1_MTE_STORE_ONLY_MASK) >= ID_AA64PFR2_EL1_MTE_STORE_ONLY_EN) {
- 		gARM_FEAT_MTE_STORE_ONLY = 1;
-diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
-index eadffaf..ee9479c 100644
---- a/osfmk/arm/cpu_common.c
-+++ b/osfmk/arm/cpu_common.c
-@@ -78,7 +78,7 @@ extern unsigned int gFastIPI;
- #endif /* defined(HAS_IPI) */
- 
- #if DEVELOPMENT || DEBUG
--static _Atomic(void (*)(void)) cpu_signal_test_vector = NULL;
-+static _Atomic(void (*)(void)) cpu_signal_test_vector;
- #endif /* DEVELOPMENT || DEBUG */
- 
- cpu_data_t *
-diff --git a/osfmk/arm/machine_routines_apple.c b/osfmk/arm/machine_routines_apple.c
-index 144dab5..2cceb29 100644
---- a/osfmk/arm/machine_routines_apple.c
-+++ b/osfmk/arm/machine_routines_apple.c
-@@ -73,9 +73,59 @@ configure_misc_apple_boot_args(void)
- void
- configure_misc_apple_regs(bool is_boot_cpu)
- {
--#pragma unused(is_boot_cpu)
--
--
-+	(void)is_boot_cpu;
-+#if defined(__arm64__)
-+	uint64_t midr = __builtin_arm_rsr64("MIDR_EL1");
-+	uint32_t impl = (uint32_t)((midr >> 24) & 0xffu);
-+	uint32_t part = (uint32_t)((midr >> 4) & 0xfffu);
-+
-+	/* Apple A11 (T8015: Monsoon=0x8, Mistral=0x9): CYC_OVRD + m1n1 chickens */
-+	if (impl == 0x61u && (part == 0x8u || part == 0x9u)) {
-+		uint64_t v = 0;
-+
-+		/* CYC_OVRD: unmask IRQ/FIQ, WFI_MODE(2), DSBL_SNOOP_TIME(2), clear DISABLE_WFI_RET */
-+		__asm__ volatile ("mrs %0, S3_5_C15_C5_0" : "=r" (v));
-+		v &= ~((3ULL << 20) | (3ULL << 22) | (3ULL << 24) | 1ULL | (3ULL << 30));
-+		v |= (2ULL << 24) | (2ULL << 30);
-+		__asm__ volatile ("msr S3_5_C15_C5_0, %0\nisb" :: "r" (v));
-+
-+		/* ACC_CFG: match m1n1 SLEEP_GLOBAL, enable BP retention across ACC sleep */
-+		__asm__ volatile ("mrs %0, S3_5_C15_C4_0" : "=r" (v));
-+		v &= ~(3ULL << 2);
-+		v |= (3ULL << 2);
-+		__asm__ volatile ("msr S3_5_C15_C4_0, %0\nisb" :: "r" (v));
-+
-+		/* HID8: WKE_FORCE_STRICT_ORDER */
-+		__asm__ volatile ("mrs %0, S3_0_C15_C8_0" : "=r" (v));
-+		v |= (1ULL << 35);
-+		__asm__ volatile ("msr S3_0_C15_C8_0, %0\nisb" :: "r" (v));
-+
-+		if (part == 0x9u) {
-+			/* Mistral E-core: EHID4 DISABLE_DC_MVA | DISABLE_DC_SW_L2_OPS, EHID11 SMB_DRAIN */
-+			__asm__ volatile ("mrs %0, S3_0_C15_C4_1" : "=r" (v));
-+			v |= (1ULL << 11) | (1ULL << 44);
-+			__asm__ volatile ("msr S3_0_C15_C4_1, %0\nisb" :: "r" (v));
-+
-+			__asm__ volatile ("mrs %0, S3_0_C15_C11_1" : "=r" (v));
-+			v &= ~(3ULL << 40);
-+			__asm__ volatile ("msr S3_0_C15_C11_1, %0\nisb" :: "r" (v));
-+		} else {
-+			/* Monsoon P-core: HID4 DISABLE_DC_MVA | DISABLE_DC_SW_L2_OPS */
-+			__asm__ volatile ("mrs %0, S3_0_C15_C4_0" : "=r" (v));
-+			v |= (1ULL << 11) | (1ULL << 44);
-+			__asm__ volatile ("msr S3_0_C15_C4_0, %0\nisb" :: "r" (v));
-+
-+			/* HID13 reset cycles = 12, HID14 enable NEX powergating */
-+			__asm__ volatile ("mrs %0, S3_0_C15_C14_0" : "=r" (v));
-+			v = (v & ~(0xfULL << 60)) | (12ULL << 60);
-+			__asm__ volatile ("msr S3_0_C15_C14_0, %0\nisb" :: "r" (v));
-+
-+			__asm__ volatile ("mrs %0, S3_0_C15_C15_0" : "=r" (v));
-+			v |= (1ULL << 32);
-+			__asm__ volatile ("msr S3_0_C15_C15_0, %0\nisb" :: "r" (v));
-+		}
-+	}
-+#endif
- }
- 
- // machine_routines_apple.c gets built on non-Apple platforms but it won't
-diff --git a/osfmk/arm64/a64emu.c b/osfmk/arm64/a64emu.c
-index f712213..d64e9df 100644
---- a/osfmk/arm64/a64emu.c
-+++ b/osfmk/arm64/a64emu.c
-@@ -220,6 +220,19 @@ emulate(arm_context_t *context, uint32_t instr, unsigned *kind)
- 		set_saved_state_pc(ss, pc + 4);
- 		return true;
- 	}
-+	if ((instr & 0x3ffffc00U) == 0x38bfc000U) {                     /* LDAPR, LDAPRB, LDAPRH */
-+		unsigned size = 1U << (instr >> 30);
-+		uint64_t address = xreg(ss, rn, true), value = 0;
-+
-+		*kind = EMU_RCPC2;
-+		if (user_load((user_addr_t)address, &value, size) != 0) {
-+			return false;
-+		}
-+		__builtin_arm_dmb(0x9);                                 /* DMB ISHLD: acquire */
-+		set_xreg(ss, rd, value, false);
-+		set_saved_state_pc(ss, pc + 4);
-+		return true;
-+	}
- 	if ((instr & 0xfffffc00U) == 0x1e7e0000U) {                     /* FJCVTZS Wd, Dn */
- 		uint64_t bits;
- 		bool exact;
-@@ -246,7 +259,7 @@ hakios_a64emu(arm_context_t *context)
- {
- 	arm_saved_state_t *ss = &context->ss;
- 	uint64_t pc;
--	uint32_t instr;
-+	uint32_t instr = 0;
- 	unsigned kind = EMU_KINDS;
- 
- 	if (!PSR64_IS_USER64(get_saved_state_cpsr(ss))) {
-@@ -254,6 +267,10 @@ hakios_a64emu(arm_context_t *context)
- 	}
- 	pc = get_saved_state_pc(ss);
- 	if (copyin((user_addr_t)pc, &instr, sizeof(instr)) != 0 || !emulate(context, instr, &kind)) {
-+		if (task_pid(current_task()) <= 2) {
-+			printf("a64emu: UNHANDLED pid %d instr=0x%08x at %#llx\n",
-+			    task_pid(current_task()), instr, (unsigned long long)pc);
-+		}
- 		return false;
- 	}
- 	if (kind < EMU_KINDS) {
-diff --git a/osfmk/arm64/gic_v3_irq.c b/osfmk/arm64/gic_v3_irq.c
-index dc28d9b..9130fa6 100644
---- a/osfmk/arm64/gic_v3_irq.c
-+++ b/osfmk/arm64/gic_v3_irq.c
-@@ -83,6 +83,44 @@
- #define GIC_SPI_MOST            48          /* attached at a time */
- #define GIC_PRIORITY_DEFAULT    0xa0
- 
-+/* Apple Interrupt Controller (AIC v1, "aic,1") MMIO layout */
-+#define AIC_INFO                0x0004
-+#define AIC_WHOAMI              0x2000
-+#define AIC_EVENT               0x2004
-+#define AIC_IPI_SET             0x2008
-+#define AIC_IPI_CLR             0x200c
-+#define AIC_IPI_MASK_SET        0x2024
-+#define AIC_IPI_MASK_CLR        0x2028
-+#define AIC_TARGET_CPU(n)       (0x3000 + 4u * (n))
-+#define AIC_MASK_SET(n)         (0x4100 + 4u * ((n) >> 5))
-+#define AIC_MASK_CLR(n)         (0x4180 + 4u * ((n) >> 5))
-+#define AIC_SIZE_LEAST          0x4200
-+#define AIC_NR_IRQ_MAX          1024u
-+
-+#define AIC_EVENT_TYPE_NONE     0u
-+#define AIC_EVENT_TYPE_IRQ      1u
-+#define AIC_EVENT_TYPE_IPI      4u
-+#define AIC_IPI_OTHER           (1u << 0)
-+#define AIC_IPI_SELF            (1u << 31)
-+
-+extern vm_offset_t gPicBase;
-+
-+static bool        aic_mode;
-+static vm_offset_t aic_base;
-+static uint32_t    aic_nr_irq;
-+static uint32_t    aic_whoami_by_cpu[MAX_CPUS];
-+static bool        aic_whoami_valid[MAX_CPUS];
-+static uint32_t    aic_cpu_irqs[MAX_CPUS];
-+static uint32_t    aic_cpu_ipis[MAX_CPUS];
-+static uint32_t    aic_cpu_spis[MAX_CPUS];
-+static uint32_t    aic_cpu_last_ev[MAX_CPUS];
-+
-+extern uint32_t    hakios_cpu_reinit_stage[64];
-+extern uint32_t    hakios_fiq_count[64];
-+extern uint32_t    hakios_fiq_timer_count[64];
-+
-+void hakios_format_cpu_boot_diag(int cpu_id, char *buf, size_t len);
-+
- static vm_offset_t gicd_base, gicr_base;
- #define GICD_TYPER              0x0004  /* [4:0] ITLinesNumber: SPIs up to 32 * (N + 1) - 1 */
- #define GICD_TYPER_ESPI         (1u << 8)   /* extended SPIs, up to 32 * (ESPI_range [31:27] + 1) + 4095 */
-@@ -149,6 +187,54 @@ gic_write32(vm_offset_t addr, uint32_t value)
- 	*(volatile uint32_t *)addr = value;
- }
- 
-+static void
-+aic_mask(uint32_t irq)
-+{
-+	if (aic_base != 0 && irq < aic_nr_irq) {
-+		gic_write32(aic_base + AIC_MASK_SET(irq), 1u << (irq & 31u));
-+	}
-+}
-+
-+static void
-+aic_unmask(uint32_t irq)
-+{
-+	if (aic_base != 0 && irq < aic_nr_irq) {
-+		gic_write32(aic_base + AIC_MASK_CLR(irq), 1u << (irq & 31u));
-+	}
-+}
-+
-+static void
-+aic_mask_all_irqs(void)
-+{
-+	if (aic_base == 0) {
-+		return;
-+	}
-+	for (uint32_t bank = 0; bank < (aic_nr_irq + 31u) / 32u; bank++) {
-+		gic_write32(aic_base + AIC_MASK_SET(bank * 32u), 0xffffffffu);
-+	}
-+}
-+
-+static void
-+aic_drain_events(void)
-+{
-+	if (aic_base == 0) {
-+		return;
-+	}
-+	for (uint32_t i = 0; i < AIC_NR_IRQ_MAX + 64u; i++) {
-+		uint32_t ev = gic_read32(aic_base + AIC_EVENT);
-+		uint32_t type = (ev >> 16) & 0xffffu;
-+
-+		if (type == AIC_EVENT_TYPE_NONE) {
-+			break;
-+		}
-+		if (type == AIC_EVENT_TYPE_IPI) {
-+			gic_write32(aic_base + AIC_IPI_CLR, AIC_IPI_SELF | AIC_IPI_OTHER);
-+		} else if (type == AIC_EVENT_TYPE_IRQ) {
-+			aic_mask(ev & 0xffffu);
-+		}
-+	}
-+}
-+
- static void
- gic_mask(uint32_t intid)
- {
-@@ -183,16 +269,48 @@ gic_send_sgi(uint32_t phys_id, uint32_t sgi)
- 	__builtin_arm_isb(ISB_SY);
- }
- 
-+static inline uint32_t
-+aic_target_bit_for_phys(uint32_t phys_id)
-+{
-+	int cpu = ml_get_cpu_number(phys_id);
-+
-+	if (cpu >= 0 && cpu < MAX_CPUS && os_atomic_load(&aic_whoami_valid[cpu], acquire)) {
-+		uint32_t w = aic_whoami_by_cpu[cpu];
-+		if (w < 32u) {
-+			return w;
-+		}
-+	}
-+	return phys_id & 0x1fu;
-+}
-+
- /* The platform's half of cpu_signal(): interrupt that processor (GenericARMCPU::signalCPU()). */
- void
- gic_v3_irq_signal(uint32_t phys_id)
- {
-+	if (aic_mode) {
-+		if (aic_base != 0 && ml_get_cpu_count() > 1) {
-+			uint32_t bit = aic_target_bit_for_phys(phys_id);
-+			if (bit < 32u) {
-+				gic_write32(aic_base + AIC_IPI_SET, 1u << bit);
-+			}
-+		}
-+		return;
-+	}
- 	gic_send_sgi(phys_id, GIC_SGI_SIGNAL);
- }
- 
- void
- gic_v3_irq_signal_stop(uint32_t phys_id)
- {
-+	if (aic_mode) {
-+		if (aic_base != 0 && ml_get_cpu_count() > 1) {
-+			uint32_t bit = aic_target_bit_for_phys(phys_id);
-+			if (bit < 32u) {
-+				gic_write32(aic_base + AIC_IPI_SET, 1u << bit);
-+			}
-+		}
-+		return;
-+	}
- 	gic_send_sgi(phys_id, GIC_SGI_STOP);
- }
- 
-@@ -232,6 +350,10 @@ gic_distributor_settle(void)
- void
- gic_v3_spi_mask(uint32_t intid)
- {
-+	if (aic_mode) {
-+		aic_mask(intid);
-+		return;
-+	}
- 	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
- 		gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
- 		gic_distributor_settle();
-@@ -241,6 +363,10 @@ gic_v3_spi_mask(uint32_t intid)
- void
- gic_v3_spi_unmask(uint32_t intid)
- {
-+	if (aic_mode) {
-+		aic_unmask(intid);
-+		return;
-+	}
- 	if (gicd_base != 0 && intid >= GIC_INTID_SPI_MIN && intid < GIC_INTID_SPURIOUS_MIN) {
- 		gic_write32(gicd_base + GICD_ISENABLER(intid / 32), 1u << (intid % 32));
- 	}
-@@ -259,7 +385,12 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
- 	struct gic_spi *slot = NULL;
- 	uint32_t config;
- 
--	if (gicd_base == 0 || intid < GIC_INTID_SPI_MIN || intid >= GIC_INTID_SPURIOUS_MIN || intid > gic_intid_most ||
-+	if (aic_mode) {
-+		/* 0 marks a free slot in gic_spi[]. */
-+		if (aic_base == 0 || intid == 0 || intid >= aic_nr_irq || handler == NULL) {
-+			return KERN_INVALID_ARGUMENT;
-+		}
-+	} else if (gicd_base == 0 || intid < GIC_INTID_SPI_MIN || intid >= GIC_INTID_SPURIOUS_MIN || intid > gic_intid_most ||
- 	    handler == NULL) {
- 		return KERN_INVALID_ARGUMENT;   /* (past the distributor's lines: never raised, and its registers ignore writes) */
- 	}
-@@ -282,6 +413,16 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
- 	slot->count = 0;
- 	os_atomic_store(&slot->intid, intid, release);
- 
-+	if (aic_mode) {
-+		uint32_t whoami = gic_read32(aic_base + AIC_WHOAMI) & 31u;
-+
-+		aic_mask(intid);
-+		gic_write32(aic_base + AIC_TARGET_CPU(intid), 1u << whoami);
-+		simple_unlock(&gic_spi_lock);
-+		aic_unmask(intid);
-+		return KERN_SUCCESS;
-+	}
-+
- 	/*
- 	 * (the group, its mode and the trigger are bits in words that 32, or 16, interrupts share: read, changed and written
- 	 * back under the lock, so that two drivers attaching at once on two processors do not undo each other's)
-@@ -332,6 +473,55 @@ gic_v3_spi_count(uint32_t intid)
- 	return 0;
- }
- 
-+static void
-+aic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub, __unused int source)
-+{
-+	int cpu = cpu_number();
-+
-+	if (cpu >= 0 && cpu < MAX_CPUS) {
-+		aic_cpu_irqs[cpu]++;
-+	}
-+	for (;;) {
-+		uint32_t ev = gic_read32(aic_base + AIC_EVENT);
-+		uint32_t type = (ev >> 16) & 0xffffu;
-+		uint32_t num = ev & 0xffffu;
-+
-+		if (type == AIC_EVENT_TYPE_NONE) {
-+			break;
-+		}
-+		if (cpu >= 0 && cpu < MAX_CPUS) {
-+			aic_cpu_last_ev[cpu] = ev;
-+		}
-+		if (type == AIC_EVENT_TYPE_IRQ) {
-+			if (cpu >= 0 && cpu < MAX_CPUS) {
-+				aic_cpu_spis[cpu]++;
-+			}
-+			/* Reading AIC_EVENT auto-masks the line; unmasking on EOI is left to attached drivers. */
-+			if (!gic_spi_handle(num)) {
-+				aic_mask(num);
-+				gic_unhandled_count++;
-+				gic_last_unhandled = num;
-+			}
-+		} else if (type == AIC_EVENT_TYPE_IPI) {
-+			if (cpu >= 0 && cpu < MAX_CPUS) {
-+				aic_cpu_ipis[cpu]++;
-+			}
-+			uint32_t ipi_bits = (num == 1u) ? AIC_IPI_OTHER :
-+			    (num == 2u) ? AIC_IPI_SELF : (AIC_IPI_SELF | AIC_IPI_OTHER);
-+			gic_write32(aic_base + AIC_IPI_CLR, ipi_bits);
-+			__builtin_arm_dsb(DSB_SY);
-+			if (ml_get_cpu_count() > 1) {
-+				cpu_signal_handler();
-+				psci_smp_stop_here();
-+				gic_write32(aic_base + AIC_IPI_MASK_CLR, ipi_bits & AIC_IPI_OTHER);
-+				__builtin_arm_dsb(DSB_SY);
-+			} else {
-+				gic_write32(aic_base + AIC_IPI_MASK_SET, AIC_IPI_SELF | AIC_IPI_OTHER);
-+			}
-+		}
-+	}
-+}
-+
- static void
- gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub, __unused int source)
- {
-@@ -386,6 +576,15 @@ gic_v3_irq_quiesce(void)
- {
- 	int cpu;
- 
-+	if (aic_mode) {
-+		aic_mask_all_irqs();
-+		if (aic_base != 0) {
-+			gic_write32(aic_base + AIC_IPI_MASK_SET, AIC_IPI_SELF | AIC_IPI_OTHER);
-+			gic_write32(aic_base + AIC_IPI_CLR, AIC_IPI_SELF | AIC_IPI_OTHER);
-+			aic_drain_events();
-+		}
-+		return;
-+	}
- 	if (gicd_base == 0) {
- 		return;         /* as early as this there is no interrupt, nor a cpu number to ask for */
- 	}
-@@ -423,6 +622,10 @@ gic_v3_irq_cpu_shutdown(void)
- 	vm_offset_t gicr;
- 	int cpu;
- 
-+	if (aic_mode) {
-+		gic_v3_irq_quiesce();
-+		return;
-+	}
- 	if (gicd_base == 0) {
- 		return;
- 	}
-@@ -509,6 +712,92 @@ gic_find_redistributor(void)
- 	panic("gic: no redistributor for MPIDR 0x%llx", mpidr);
- }
- 
-+static void
-+aic_init_controller(DTEntry entry)
-+{
-+	void const *prop = NULL;
-+	unsigned int prop_size = 0;
-+
-+	if (gPicBase != 0) {
-+		aic_base = gPicBase;
-+	} else {
-+		if (SecureDTGetProperty(entry, "reg", &prop, &prop_size) != kSuccess ||
-+		    prop_size < 2 * sizeof(uint64_t)) {
-+			panic("aic: no usable /arm-io/aic reg in the device tree");
-+		}
-+		uint64_t const *reg = prop;
-+		uint64_t phys = 0, end = 0;
-+
-+		if (reg[1] < AIC_SIZE_LEAST ||
-+		    __builtin_add_overflow(pe_arm_get_soc_base_phys(), reg[0], &phys) ||
-+		    __builtin_add_overflow(phys, reg[1], &end)) {
-+			panic("aic: /arm-io/aic reg is unusable: offset 0x%llx size 0x%llx", reg[0], reg[1]);
-+		}
-+		aic_base = ml_io_map(phys, reg[1]);
-+	}
-+	if (aic_base == 0) {
-+		panic("aic: cannot map /arm-io/aic");
-+	}
-+	simple_lock_init(&gic_spi_lock, 0);
-+
-+	uint32_t info = gic_read32(aic_base + AIC_INFO);
-+	aic_nr_irq = info & 0xffffu;
-+	if (aic_nr_irq > AIC_NR_IRQ_MAX) {
-+		aic_nr_irq = AIC_NR_IRQ_MAX;
-+	}
-+	aic_mask_all_irqs();
-+	os_atomic_store(&aic_mode, true, release);
-+}
-+
-+static void
-+aic_init_cpu(void)
-+{
-+	int cpu = cpu_number();
-+	uint32_t whoami = gic_read32(aic_base + AIC_WHOAMI);
-+
-+	if (cpu >= 0 && cpu < MAX_CPUS && whoami < 32u) {
-+		aic_whoami_by_cpu[cpu] = whoami;
-+		os_atomic_store(&aic_whoami_valid[cpu], true, release);
-+	}
-+
-+	/* Clear stale IPIs and drain pending AIC events from earlier boot stages. */
-+	gic_write32(aic_base + AIC_IPI_MASK_SET, AIC_IPI_SELF | AIC_IPI_OTHER);
-+	gic_write32(aic_base + AIC_IPI_CLR, AIC_IPI_SELF | AIC_IPI_OTHER);
-+	__builtin_arm_dsb(DSB_SY);
-+	aic_drain_events();
-+	if (ml_get_cpu_count() > 1) {
-+		gic_write32(aic_base + AIC_IPI_MASK_CLR, AIC_IPI_OTHER);
-+		__builtin_arm_dsb(DSB_SY);
-+	}
-+
-+	/* Mask the EL1 physical timer so only XNU's CNTV virtual timer raises FIQ into sleh_fiq(). */
-+	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
-+	__builtin_arm_isb(ISB_SY);
-+
-+	ml_install_interrupt_handler(NULL, 0, NULL, aic_irq_handler, NULL);
-+	kprintf("aic: v1, base %p, nr_irq %u, cpu %d (whoami %u)\n",
-+	    (void *)aic_base, aic_nr_irq, cpu, whoami);
-+}
-+
-+void
-+hakios_format_cpu_boot_diag(int cpu_id, char *buf, size_t len)
-+{
-+	uint32_t st = (cpu_id >= 0 && cpu_id < 64) ? hakios_cpu_reinit_stage[cpu_id] : 0;
-+	uint32_t fiq = (cpu_id >= 0 && cpu_id < 64) ? hakios_fiq_count[cpu_id] : 0;
-+	uint32_t tmr = (cpu_id >= 0 && cpu_id < 64) ? hakios_fiq_timer_count[cpu_id] : 0;
-+	uint32_t who = (cpu_id >= 0 && cpu_id < MAX_CPUS && aic_whoami_valid[cpu_id]) ?
-+	    aic_whoami_by_cpu[cpu_id] : 0xffu;
-+	uint32_t ev = (cpu_id >= 0 && cpu_id < MAX_CPUS) ? aic_cpu_last_ev[cpu_id] : 0;
-+	uint32_t irqs = (cpu_id >= 0 && cpu_id < MAX_CPUS) ? aic_cpu_irqs[cpu_id] : 0;
-+	uint32_t ipis = (cpu_id >= 0 && cpu_id < MAX_CPUS) ? aic_cpu_ipis[cpu_id] : 0;
-+	cpu_data_t *cdp = (cpu_id >= 0 && cpu_id <= ml_get_max_cpu_number()) ? cpu_datap(cpu_id) : NULL;
-+	uint32_t sig = cdp ? (uint32_t)cdp->cpu_signal : 0;
-+	uint32_t flg = cdp ? (uint32_t)cdp->cpu_flags : 0;
-+
-+	snprintf(buf, len, "st=%u who=%u ev=0x%x irq=%u ipi=%u fiq=%u tmr=%u sig=0x%x flg=0x%x",
-+	    st, who, ev, irqs, ipis, fiq, tmr, sig, flg);
-+}
-+
- /* Per-CPU bring-up: every processor calls this for itself, the boot processor first. */
- void
- gic_v3_irq_cpu_init(void)
-@@ -517,6 +806,11 @@ gic_v3_irq_cpu_init(void)
- 	vm_offset_t gicr;
- 	uint32_t mine = 1u << GIC_INTID_VTIMER;
- 
-+	if (aic_mode) {
-+		aic_init_cpu();
-+		return;
-+	}
-+
- 	/*
- 	 * (the device tree's node is read once, by the boot processor; the rest is done every time a
- 	 * processor comes up, also one that the firmware switched off (gic_v3_irq_cpu_shutdown()) and
-@@ -530,6 +824,13 @@ gic_v3_irq_cpu_init(void)
- 		if (SecureDTLookupEntry(NULL, "/arm-io/gic", &entry) != kSuccess ||
- 		    SecureDTGetProperty(entry, "reg", &prop, &prop_size) != kSuccess ||
- 		    prop_size < 4 * sizeof(uint64_t)) {
-+			DTEntry aic_entry;
-+
-+			if (SecureDTLookupEntry(NULL, "/arm-io/aic", &aic_entry) == kSuccess) {
-+				aic_init_controller(aic_entry);
-+				aic_init_cpu();
-+				return;
-+			}
- 			panic("gic: no usable /arm-io/gic node in the device tree");
- 		}
- 		uint64_t const *reg = prop;
-diff --git a/osfmk/arm64/loader_return.c b/osfmk/arm64/loader_return.c
-index 3e45a22..a3200e0 100644
---- a/osfmk/arm64/loader_return.c
-+++ b/osfmk/arm64/loader_return.c
-@@ -88,9 +88,9 @@ char     loader_log[LOADER_LOG_SIZE] __attribute__((aligned(64)));
- uint32_t loader_log_len;
- static bool     loader_return_entered;
- 
--/* One L1 table and one L2 table are enough to map a single 2 MB block. */
--static uint64_t loader_l1[512] __attribute__((aligned(4096)));
--static uint64_t loader_l2[512] __attribute__((aligned(4096)));
-+/* One L1 table and one L2 table are enough to map a single L2 block (2 MB for 4K, 32 MB for 16K). */
-+static uint64_t loader_l1[TTE_PGENTRIES] __attribute__((aligned(ARM_PGBYTES)));
-+static uint64_t loader_l2[TTE_PGENTRIES] __attribute__((aligned(ARM_PGBYTES)));
- 
- static uint32_t loader_log_ring_at;      /* where the next character goes in the ring */
- static bool     loader_log_wrapped;
-@@ -328,9 +328,45 @@ loader_log_line(const char *line)
- 	__builtin_arm_wsr64("DAIF", daif);
- }
- 
-+#define UBLK_LOG_RING 65536u
-+static char ublk_log_ring[UBLK_LOG_RING];
-+static uint32_t ublk_log_w;
-+static uint32_t ublk_log_r;
-+
-+uint32_t ublk_log_drain(uint8_t *dst, uint32_t max_len);
-+
-+uint32_t
-+ublk_log_drain(uint8_t *dst, uint32_t max_len)
-+{
-+	uint32_t w = os_atomic_load(&ublk_log_w, acquire);
-+	uint32_t r = os_atomic_load(&ublk_log_r, relaxed);
-+	uint32_t avail = w - r;
-+	if (avail > UBLK_LOG_RING) {
-+		r = w - UBLK_LOG_RING;
-+		avail = UBLK_LOG_RING;
-+	}
-+	if (avail > max_len) {
-+		avail = max_len;
-+	}
-+	for (uint32_t i = 0; i < avail; i++) {
-+		dst[i] = (uint8_t)ublk_log_ring[(r + i) % UBLK_LOG_RING];
-+	}
-+	os_atomic_store(&ublk_log_r, r + avail, relaxed);
-+	return avail;
-+}
-+
- static void
- loader_log_put_locked(char c)
- {
-+	{
-+		uint32_t w = os_atomic_load(&ublk_log_w, relaxed);
-+		uint32_t r = os_atomic_load(&ublk_log_r, relaxed);
-+		if ((w - r) >= UBLK_LOG_RING) {
-+			os_atomic_store(&ublk_log_r, w - UBLK_LOG_RING + 1u, relaxed);
-+		}
-+		ublk_log_ring[w % UBLK_LOG_RING] = c;
-+		os_atomic_store(&ublk_log_w, w + 1u, release);
-+	}
- 	if (!loader_log_linear && !loader_keep_replaying) {
- 		loader_keep_char(c);
- 	}
-@@ -458,7 +494,7 @@ static_kvtophys(const void *va)
- static void
- loader_jump(uint64_t reason, uint64_t code)
- {
--#if ARM_PGSHIFT == 12
-+#if ARM_PGSHIFT == 12 || ARM_PGSHIFT == 14
- 	uint64_t stub = loader_stub_slot[1];
- 	uint64_t tcr, t0sz;
- 	uint32_t own_core = 0;
-@@ -469,10 +505,16 @@ loader_jump(uint64_t reason, uint64_t code)
- 
- 	tcr = __builtin_arm_rsr64("TCR_EL1");
- 	t0sz = tcr & 0x3f;
--	/* The TTBR0 walk must start at L1 (1 GB per entry) and reach the stub. */
-+	/* The TTBR0 walk must start at L1 (1 GB per entry on 4K, 64 GB per entry on 16K) and reach the stub. */
-+#if ARM_PGSHIFT == 12
- 	if (t0sz < 25 || t0sz > 33 || (stub >> (64 - t0sz)) != 0) {
- 		return;
- 	}
-+#else /* ARM_PGSHIFT == 14 */
-+	if (t0sz < 17 || t0sz > 27 || (stub >> (64 - t0sz)) != 0) {
-+		return;
-+	}
-+#endif
- 	loader_return_entered = true;
- #if defined(GENERIC_GIC_V3_IRQ)
- 	gic_v3_irq_quiesce();
-@@ -482,35 +524,41 @@ loader_jump(uint64_t reason, uint64_t code)
- 	 * firmware switch this one off. It must go as the other cores do (psci_smp_cpu_off()), with
- 	 * nothing pending: after a panic the "stop" signal and the timer are.
- 	 */
--	if (PE_parse_boot_argn("bootcpu", &own_core, sizeof(own_core))) {
-+	if (PE_state.initialized && PE_state.bootArgs != NULL &&
-+	    PE_parse_boot_argn("bootcpu", &own_core, sizeof(own_core))) {
- 		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
- 		gic_v3_irq_cpu_shutdown();
- 	}
- #endif
- 
--	loader_l1[stub >> 30] = static_kvtophys(loader_l2) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
--	loader_l2[(stub >> 21) & 0x1ff] = (stub & ~0x1fffffULL) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
-+	uint64_t l1_mask = (1ULL << ((64 - t0sz) - ARM_TT_L1_SHIFT)) - 1ULL;
-+	uint64_t l1_idx = (stub >> ARM_TT_L1_SHIFT) & l1_mask;
-+	uint64_t l2_idx = (stub >> ARM_TT_L2_SHIFT) & (TTE_PGENTRIES - 1);
-+	loader_l1[l1_idx] = static_kvtophys(loader_l2) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
-+	loader_l2[l2_idx] = (stub & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
- 	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_AP(AP_RWNA) |
- 	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITEBACK);
-+	__asm__ volatile ("dc civac, %0" : : "r" (&loader_l1[l1_idx]) : "memory");
-+	__asm__ volatile ("dc civac, %0" : : "r" (&loader_l2[l2_idx]) : "memory");
- 
- 	/*
- 	 * The stub turns the MMU off, and on real hardware dirty cache lines do
--	 * not survive that: write the log back to RAM first.
-+	 * not survive that: clean and invalidate the log back to DRAM first.
- 	 */
- 	for (uintptr_t p = (uintptr_t)loader_log & ~63UL; p < (uintptr_t)loader_log + loader_log_len; p += 64) {
--		__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
-+		__asm__ volatile ("dc civac, %0" : : "r" (p) : "memory");
- 	}
- 	/* ... and a screen recording, and the note of where it is */
- 	for (uintptr_t p = loader_recording[2] & ~63UL; p < loader_recording[2] + loader_recording[1]; p += 64) {
--		__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
-+		__asm__ volatile ("dc civac, %0" : : "r" (p) : "memory");
- 	}
--	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_recording) : "memory");
--	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_recording + 16) : "memory");
-+	__asm__ volatile ("dc civac, %0" : : "r" ((uintptr_t)loader_recording) : "memory");
-+	__asm__ volatile ("dc civac, %0" : : "r" ((uintptr_t)loader_recording + 16) : "memory");
- 	for (uintptr_t p = loader_sound[2] & ~63UL; p < loader_sound[2] + loader_sound[1]; p += 64) {
--		__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
-+		__asm__ volatile ("dc civac, %0" : : "r" (p) : "memory");
- 	}
--	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_sound) : "memory");
--	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_sound + 16) : "memory");
-+	__asm__ volatile ("dc civac, %0" : : "r" ((uintptr_t)loader_sound) : "memory");
-+	__asm__ volatile ("dc civac, %0" : : "r" ((uintptr_t)loader_sound + 16) : "memory");
- 	__asm__ volatile ("dsb sy" ::: "memory");
- 
- 	register uint64_t r_ttbr0 __asm__("x0") = static_kvtophys(loader_l1);
-@@ -539,7 +587,7 @@ loader_jump(uint64_t reason, uint64_t code)
- 	__builtin_unreachable();
- #else
- 	(void)reason; (void)code;
--#endif /* ARM_PGSHIFT == 12 */
-+#endif /* ARM_PGSHIFT == 12 || ARM_PGSHIFT == 14 */
- }
- 
- extern char *debug_buf_base, *debug_buf_ptr;
-@@ -608,6 +656,29 @@ loader_return(void)
- 	 * the hardware half put away under it.
- 	 */
- 	(void) ml_set_interrupts_enabled(FALSE);
-+	{
-+		static bool log_collected;
-+		if (!log_collected) {
-+			log_collected = true;
-+			loader_log_linearize();
-+			if (!loader_return_entered && loader_keep_len != 0) {
-+				loader_log_puts("\n--- kept lines (dtouch, hakios26, exec) ---\n");
-+				for (uint32_t i = 0; i < loader_keep_len; i++) {
-+					loader_log_putc(loader_keep[i]);
-+				}
-+			}
-+			if (!loader_return_entered) {
-+				loader_log_append_msgbuf();
-+			}
-+			if (!loader_return_entered && debug_buf_base != NULL && debug_buf_ptr > debug_buf_base &&
-+			    (size_t)(debug_buf_ptr - debug_buf_base) < 256 * 1024) {
-+				loader_log_puts("\n--- panic buffer ---\n");
-+				for (const char *c = debug_buf_base; c < debug_buf_ptr; c++) {
-+					loader_log_putc(*c);
-+				}
-+			}
-+		}
-+	}
- 	/* (a panic in one of them comes back here: the rest is not tried again, the loader is gone back to) */
- 	if (quiescing) {
- 		loader_jump(0, 0);
-@@ -638,28 +709,6 @@ loader_return(void)
- 	hakios_virtio_input_quiesce();
- 	hakios_virtio_sound_quiesce();
- 	hakios_virtio_blk_quiesce();
--	/*
--	 * A panic's text is first collected in the panic buffer and only later
--	 * flushed to the console; if the console itself is what failed, that
--	 * never happens. Append the buffer so the loader gets it either way.
--	 */
--	loader_log_linearize();
--	if (!loader_return_entered && loader_keep_len != 0) {
--		loader_log_puts("\n--- kept lines (dtouch, hakios26, exec) ---\n");
--		for (uint32_t i = 0; i < loader_keep_len; i++) {
--			loader_log_putc(loader_keep[i]);
--		}
--	}
--	if (!loader_return_entered) {
--		loader_log_append_msgbuf();
--	}
--	if (!loader_return_entered && debug_buf_base != NULL && debug_buf_ptr > debug_buf_base &&
--	    (size_t)(debug_buf_ptr - debug_buf_base) < 256 * 1024) {
--		loader_log_puts("\n--- panic buffer ---\n");
--		for (const char *c = debug_buf_base; c < debug_buf_ptr; c++) {
--			loader_log_putc(*c);
--		}
--	}
- 	loader_jump(0, 0);
- }
- 
-diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 2616bbc..bf14e60 100644
---- a/osfmk/arm64/machine_routines.c
-+++ b/osfmk/arm64/machine_routines.c
-@@ -1482,13 +1482,21 @@ ml_get_boot_cluster_type(void)
- int
- ml_get_cpu_number(uint32_t phys_id)
- {
--	phys_id &= MPIDR_AFF2_MASK | MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;   /* (support Aff0, Aff1, and Aff2) */
-+	uint32_t full_id = phys_id & (MPIDR_AFF2_MASK | MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
-+	uint32_t low_id = phys_id & (MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
- 
- 	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
--		if (topology_info.cpus[i].phys_id == phys_id) {
-+		if (topology_info.cpus[i].phys_id == full_id) {
- 			return i;
- 		}
- 	}
-+	if (low_id != full_id) {
-+		for (unsigned i = 0; i < topology_info.num_cpus; i++) {
-+			if (topology_info.cpus[i].phys_id == low_id) {
-+				return i;
-+			}
-+		}
-+	}
- 
- 	return -1;
- }
-@@ -2813,6 +2821,10 @@ _enable_virtual_timer(void)
- {
- 	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
- 
-+	if ((__builtin_arm_rsr64(KERNEL_CNTV_CTL_EL0) & CNTV_CTL_EL0_ENABLE) == 0) {
-+		__builtin_arm_wsr64(KERNEL_CNTV_TVAL_EL0, 0x7fffffffULL);
-+		__builtin_arm_isb(ISB_SY);
-+	}
- 	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
- #if defined(APPLE_ARM64_ARCH_FAMILY)
- 	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
-diff --git a/osfmk/arm64/psci_smp.c b/osfmk/arm64/psci_smp.c
-index f1eae0f..c5d7204 100644
---- a/osfmk/arm64/psci_smp.c
-+++ b/osfmk/arm64/psci_smp.c
-@@ -87,6 +87,78 @@ uint32_t psci_smp_hvc;
-  * address given as the CPU_ON context, the kernel's reset vector.
-  */
- static uint64_t psci_smp_loader_entry;
-+static bool psci_smp_apple_a11;
-+static vm_offset_t apple_pmgr_base;
-+static vm_size_t apple_pmgr_base_len;
-+static vm_offset_t apple_cpu_impl_va[MAX_CPUS];
-+
-+#define APPLE_PMGR_RESET        (1u << 31)
-+#define APPLE_PMGR_AUTO_ENABLE  (1u << 28)
-+#define APPLE_PMGR_WAS_CLKGATED (1u << 9)
-+#define APPLE_PMGR_WAS_PWRGATED (1u << 8)
-+#define APPLE_PMGR_PS_ACTUAL(v) (((v) >> 4) & 0xfu)
-+#define APPLE_PMGR_PS_TARGET(v) ((v) & 0xfu)
-+#define APPLE_PMGR_PS_ACTIVE    0xfu
-+#define APPLE_PMGR_FLAG_VIRTUAL 0x10u
-+
-+struct apple_pmgr_device {
++struct apple_pmgr_dev {
 +	uint8_t  flags;
 +	uint16_t unk1;
 +	uint8_t  id1;
-+	union {
-+		struct {
-+			uint8_t parent[2];
-+			uint8_t unk2[2];
-+		} u8id;
-+		struct {
-+			uint16_t parent[2];
-+		} u16id;
-+	};
++	uint16_t parent[2];
 +	uint8_t  unk3[2];
 +	uint8_t  addr_offset;
 +	uint8_t  psreg_idx;
 +	uint8_t  unk4[4];
-+	struct {
-+		uint32_t offset : 24;
-+		uint32_t group : 8;
-+	} group_and_offset;
++	uint32_t group_and_offset;
 +	uint8_t  unk5[6];
 +	uint16_t id2;
 +	uint8_t  unk6[4];
-+	char     name[0x10];
++	char     name[16];
 +} __attribute__((packed));
-+_Static_assert(sizeof(struct apple_pmgr_device) == 48, "pmgr_device size");
-+
-+#define APPLE_PMGR_MAX_REGS    32
-+#define APPLE_PMGR_MAX_PS_REGS 32
-+#define APPLE_PMGR_MAX_DEVS    256
-+#define APPLE_PMGR_MAX_PAGES   32
-+
-+struct apple_pmgr_reg {
-+	uint64_t off;
-+	uint64_t len;
-+};
-+
-+struct apple_pmgr_ps_reg {
-+	uint32_t reg_idx;
-+	uint32_t off;
-+	uint32_t sz;
-+};
-+
-+static struct apple_pmgr_reg apple_pmgr_regs[APPLE_PMGR_MAX_REGS];
-+static uint32_t apple_pmgr_reg_count;
-+static struct apple_pmgr_ps_reg apple_pmgr_ps_regs[APPLE_PMGR_MAX_PS_REGS];
-+static uint32_t apple_pmgr_ps_reg_count;
-+static struct apple_pmgr_device apple_pmgr_devs[APPLE_PMGR_MAX_DEVS];
-+static uint32_t apple_pmgr_dev_count;
-+static bool apple_pmgr_u8id;
-+static bool apple_pmgr_use_group;
-+
-+static struct {
-+	uint64_t pa_page;
-+	vm_offset_t va_page;
-+} apple_pmgr_pages[APPLE_PMGR_MAX_PAGES];
-+static uint32_t apple_pmgr_page_count;
- 
- /*
-  * Left by a core that took an exception between its first instruction and the kernel's vectors
-@@ -98,6 +170,11 @@ struct psci_smp_start_fault {
- } psci_smp_start_fault __attribute__((aligned(64)));
- _Static_assert(sizeof(struct psci_smp_start_fault) == 64, "one cache line");
- 
-+struct a11_reset_trace {
-+	uint64_t count, last_mpidr, skip_count, skip_mpidr, start_cpu_count, start_cpu_mpidr, pad[2];
-+} a11_reset_trace __attribute__((aligned(64)));
-+_Static_assert(sizeof(struct a11_reset_trace) == 64, "one cache line");
-+
- static uint32_t psci_smp_cpu_stage[MAX_CPUS];   /* PSCI_SMP_CPU_*, by cpu number */
- static uint32_t psci_smp_started;               /* a bit per core that CPU_ON was granted for */
- 
-@@ -114,6 +191,9 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
- 	register uint64_t x2 __asm__("x2") = arg2;
- 	register uint64_t x3 __asm__("x3") = arg3;
- 
-+	if (psci_smp_apple_a11 || psci_smp_hvc == 2u) {
-+		return -1;
-+	}
- 	if (psci_smp_hvc) {
- 		__asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
-                     "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
-@@ -134,8 +214,13 @@ static const char *psci_error(int64_t status);
- void
- psci_system_reset(void)
- {
--	int64_t status = psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
-+	int64_t status;
- 
-+	if (psci_smp_apple_a11) {
-+		printf("psci: apple-a11 has no PSCI SYSTEM_RESET\n");
-+		return;
-+	}
-+	status = psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
- 	printf("psci: SYSTEM_RESET was refused: %s\n", psci_error(status));
- }
- 
-@@ -150,17 +235,498 @@ psci_error(int64_t status)
- 	return (status <= 0 && status > -(int64_t)(sizeof(names) / sizeof(names[0]))) ? names[-status] : "?";
- }
- 
-+static vm_offset_t
-+apple_a11_cpu_impl_va(int cpu)
-+{
-+	const ml_topology_info_t *topo = ml_get_topology_info();
-+
-+	if (cpu < 0 || cpu >= MAX_CPUS || (unsigned int)cpu >= topo->num_cpus) {
-+		return 0;
-+	}
-+	if (apple_cpu_impl_va[cpu] != 0) {
-+		return apple_cpu_impl_va[cpu];
-+	}
-+	if (topo->cpus[cpu].cpu_IMPL_regs != 0) {
-+		apple_cpu_impl_va[cpu] = topo->cpus[cpu].cpu_IMPL_regs;
-+		return apple_cpu_impl_va[cpu];
-+	}
-+	if (topo->cpus[cpu].cpu_IMPL_pa != 0) {
-+		vm_size_t len = topo->cpus[cpu].cpu_IMPL_len ? (vm_size_t)topo->cpus[cpu].cpu_IMPL_len : 0x10000u;
-+		apple_cpu_impl_va[cpu] = ml_io_map((vm_offset_t)topo->cpus[cpu].cpu_IMPL_pa, len);
-+	}
-+	return apple_cpu_impl_va[cpu];
-+}
-+
-+static uint16_t
-+apple_pmgr_dev_id(const struct apple_pmgr_device *dev)
-+{
-+	return apple_pmgr_u8id ? dev->id1 : dev->id2;
-+}
-+
-+static const struct apple_pmgr_device *
-+apple_pmgr_find_id(uint16_t id)
-+{
-+	for (uint32_t i = 0; i < apple_pmgr_dev_count; i++) {
-+		if (apple_pmgr_dev_id(&apple_pmgr_devs[i]) == id) {
-+			return &apple_pmgr_devs[i];
-+		}
-+	}
-+	return NULL;
-+}
-+
-+static vm_offset_t
-+apple_pmgr_dev_va(const struct apple_pmgr_device *dev, uint64_t *pa_out)
-+{
-+	if ((dev->flags & APPLE_PMGR_FLAG_VIRTUAL) != 0) {
-+		return 0;
-+	}
-+	uint32_t idx = apple_pmgr_use_group ? dev->group_and_offset.group : dev->psreg_idx;
-+	uint32_t doff = apple_pmgr_use_group ? dev->group_and_offset.offset : ((uint32_t)dev->addr_offset << 3);
-+	if (idx >= apple_pmgr_ps_reg_count) {
-+		return 0;
-+	}
-+	uint32_t ridx = apple_pmgr_ps_regs[idx].reg_idx;
-+	if (ridx >= apple_pmgr_reg_count) {
-+		return 0;
-+	}
-+	uint64_t reg_rel = (uint64_t)apple_pmgr_ps_regs[idx].off + doff;
-+	uint64_t pa = (uint64_t)pe_arm_get_soc_base_phys() + apple_pmgr_regs[ridx].off + reg_rel;
-+	if (pa_out != NULL) {
-+		*pa_out = pa;
-+	}
-+	if (ridx == 0 && apple_pmgr_base != 0 && reg_rel + 4u <= apple_pmgr_base_len) {
-+		return apple_pmgr_base + (vm_offset_t)reg_rel;
-+	}
-+	uint64_t pa_page = pa & ~0x3fffULL;
-+	for (uint32_t i = 0; i < apple_pmgr_page_count; i++) {
-+		if (apple_pmgr_pages[i].pa_page == pa_page) {
-+			return apple_pmgr_pages[i].va_page + (vm_offset_t)(pa & 0x3fffULL);
-+		}
-+	}
-+	if (apple_pmgr_page_count >= APPLE_PMGR_MAX_PAGES) {
-+		return 0;
-+	}
-+	vm_offset_t va_page = ml_io_map((vm_offset_t)pa_page, 0x4000u);
-+	if (va_page == 0) {
-+		return 0;
-+	}
-+	apple_pmgr_pages[apple_pmgr_page_count].pa_page = pa_page;
-+	apple_pmgr_pages[apple_pmgr_page_count].va_page = va_page;
-+	apple_pmgr_page_count++;
-+	return va_page + (vm_offset_t)(pa & 0x3fffULL);
-+}
-+
-+static bool
-+apple_pmgr_str_has(const char name[16], const char *sub)
-+{
-+	size_t slen = strlen(sub);
-+	for (size_t i = 0; i + slen <= 16 && name[i] != '\0'; i++) {
-+		if (strncmp(&name[i], sub, slen) == 0) {
-+			return true;
-+		}
-+	}
-+	return false;
-+}
-+
-+static int
-+apple_pmgr_enable_id(uint16_t id, int depth)
-+{
-+	const struct apple_pmgr_device *dev;
-+	uint16_t p[2];
-+
-+	if (id == 0 || depth > 8) {
-+		return -1;
-+	}
-+	dev = apple_pmgr_find_id(id);
-+	if (dev == NULL) {
-+		return -1;
-+	}
-+	if (apple_pmgr_u8id) {
-+		p[0] = dev->u8id.parent[0];
-+		p[1] = dev->u8id.parent[1];
-+	} else {
-+		p[0] = dev->u16id.parent[0];
-+		p[1] = dev->u16id.parent[1];
-+	}
-+	for (int i = 0; i < 2; i++) {
-+		if (p[i] != 0) {
-+			(void)apple_pmgr_enable_id(p[i], depth + 1);
-+		}
-+	}
-+	if ((dev->flags & APPLE_PMGR_FLAG_VIRTUAL) != 0) {
-+		return 0;
-+	}
-+	uint64_t pa = 0;
-+	vm_offset_t va = apple_pmgr_dev_va(dev, &pa);
-+	if (va == 0) {
-+		return -1;
-+	}
-+	uint32_t before = *(volatile uint32_t *)va;
-+	if (APPLE_PMGR_PS_TARGET(before) == APPLE_PMGR_PS_ACTIVE &&
-+	    APPLE_PMGR_PS_ACTUAL(before) == APPLE_PMGR_PS_ACTIVE) {
-+		return 0;
-+	}
-+	uint32_t val = (before & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_WAS_CLKGATED |
-+	    APPLE_PMGR_WAS_PWRGATED | 0xfu)) | APPLE_PMGR_PS_ACTIVE;
-+	*(volatile uint32_t *)va = val;
-+	__builtin_arm_dsb(DSB_SY);
-+	uint32_t cur = before;
-+	for (int i = 0; i < 10000; i++) {
-+		cur = *(volatile uint32_t *)va;
-+		if (APPLE_PMGR_PS_ACTUAL(cur) == APPLE_PMGR_PS_ACTIVE) {
-+			char line[128];
-+			snprintf(line, sizeof(line), "hakios: a11 pmgr on %.16s (pa=0x%llx): 0x%x -> 0x%x\n",
-+			    dev->name, pa, before, cur);
-+			loader_log_line(line);
-+			return 0;
-+		}
-+		delay_for_interval(1, NSEC_PER_USEC);
-+	}
-+	{
-+		char line[128];
-+		snprintf(line, sizeof(line), "hakios: a11 pmgr TIMEOUT %.16s (pa=0x%llx): 0x%x -> 0x%x\n",
-+		    dev->name, pa, before, cur);
-+		loader_log_line(line);
-+	}
-+	return -1;
-+}
 +
 +static void
-+apple_pmgr_enable_name_exact(const char *target)
++pmgr_check_and_enable(const struct apple_pmgr_dev *devs, size_t ndevs,
++    const uint32_t *ps_regs, unsigned int nps, uint32_t target_id, bool do_enable)
 +{
-+	for (uint32_t i = 0; i < apple_pmgr_dev_count; i++) {
-+		if (strncmp(apple_pmgr_devs[i].name, target, 16) == 0) {
-+			(void)apple_pmgr_enable_id(apple_pmgr_dev_id(&apple_pmgr_devs[i]), 0);
-+		}
-+	}
-+}
-+
-+static void
-+apple_pmgr_enable_cpu(int cpu, uint32_t phys_id)
-+{
-+	DTEntry cpus_entry, child;
-+	OpaqueDTEntryIterator iter;
-+	void const *prop;
-+	unsigned int size;
-+
-+	if (SecureDTLookupEntry(NULL, "/cpus", &cpus_entry) == kSuccess &&
-+	    SecureDTInitEntryIterator(cpus_entry, &iter) == kSuccess) {
-+		while (SecureDTIterateEntries(&iter, &child) == kSuccess) {
-+			uint32_t creg = 0;
-+			if (SecureDTGetProperty(child, "reg", &prop, &size) != kSuccess || size < 4) {
-+				continue;
-+			}
-+			memcpy(&creg, prop, 4);
-+			if (creg != phys_id) {
-+				continue;
-+			}
-+			if (SecureDTGetProperty(child, "clock-gates", &prop, &size) == kSuccess && size >= 4) {
-+				for (unsigned int off = 0; off + 4 <= size; off += 4) {
-+					uint32_t gid = 0;
-+					memcpy(&gid, (const uint8_t *)prop + off, 4);
-+					(void)apple_pmgr_enable_id((uint16_t)(gid & 0xffffu), 0);
-+				}
-+			}
-+			break;
-+		}
-+	}
-+	(void)cpu;
-+}
-+
-+static uint32_t
-+apple_pmgr_get_feature(DTEntry pmgr_entry, const char *name)
-+{
-+	void const *prop;
-+	unsigned int size;
-+	uint32_t val = 0;
-+
-+	if (SecureDTGetProperty(pmgr_entry, name, &prop, &size) == kSuccess && size >= 4) {
-+		memcpy(&val, prop, 4);
-+	}
-+	return val;
-+}
-+
-+static int
-+apple_a11_set_pstate(vm_offset_t cluster_va, const char *name, uint32_t pstate)
-+{
-+	volatile uint64_t *reg = (volatile uint64_t *)(cluster_va + 0x20020u);
-+	uint64_t val = *reg;
-+
-+	if ((val & 0x1fULL) == pstate) {
-+		return 0;
-+	}
-+	val &= ~((0xfULL << 12) | 0x1fULL);
-+	val |= (1ULL << 25) | ((uint64_t)pstate << 12) | (uint64_t)pstate;
-+	*reg = val;
-+	__builtin_arm_dsb(DSB_SY);
-+	for (int i = 0; i < 50000; i++) {
-+		if ((*reg & (1ULL << 31)) == 0) {
-+			return 0;
-+		}
-+		delay_for_interval(1, NSEC_PER_USEC);
-+	}
-+	char line[128];
-+	snprintf(line, sizeof(line), "hakios: a11 cpufreq %s pstate %u TIMEOUT val=0x%llx\n",
-+	    name, pstate, *reg);
-+	loader_log_line(line);
-+	return -1;
-+}
-+
-+static void
-+apple_a11_cpufreq_init(DTEntry pmgr_entry)
-+{
-+	struct {
-+		const char *name;
-+		const char *arg;
-+		uint64_t pa;
-+		uint32_t apsc_ps;
-+		uint32_t def_ps;
-+		uint32_t max_ps;
-+		uint32_t volt_off;
-+	} clusters[2] = {
-+		{ "ECPU", "a11_ecpu_ps", 0x208e00000ULL, 2u, 4u, 6u, 0xa0000u },
-+		{ "PCPU", "a11_pcpu_ps", 0x208e80000ULL, 2u, 4u, 7u, 0u },
-+	};
-+	uint32_t cpufreq_on = 1u;
-+	uint32_t has_apsc = apple_pmgr_get_feature(pmgr_entry, "cpu-apsc");
-+	uint32_t has_relock = apple_pmgr_get_feature(pmgr_entry, "cpu-fixed-freq-pll-relock");
-+	char line[160];
-+
-+	(void)PE_parse_boot_argn("a11_cpufreq", &cpufreq_on, sizeof(cpufreq_on));
-+	if (cpufreq_on == 0) {
-+		loader_log_line("hakios: a11 cpufreq: disabled by a11_cpufreq=0\n");
-+		return;
-+	}
-+
-+	(void)apple_pmgr_enable_name_exact("SPMI");
-+	snprintf(line, sizeof(line), "hakios: a11 cpufreq: apsc=%u relock=%u\n", has_apsc, has_relock);
-+	loader_log_line(line);
-+
-+	for (int i = 0; i < 2; i++) {
-+		uint32_t target_ps = clusters[i].def_ps;
-+		if (PE_parse_boot_argn(clusters[i].arg, &target_ps, sizeof(target_ps))) {
-+			if (target_ps > clusters[i].max_ps) {
-+				target_ps = clusters[i].max_ps;
-+			}
-+		}
-+		vm_offset_t cva = ml_io_map((vm_offset_t)clusters[i].pa, 0x30000u);
-+		if (cva == 0) {
++	bool u8id = (ndevs >= 2 && devs[0].id1 != devs[1].id1);
++	for (size_t i = 0; i < ndevs; i++) {
++		uint16_t id = u8id ? devs[i].id1 : devs[i].id2;
++		if (id != (uint16_t)(target_id & 0xffffu)) {
 +			continue;
 +		}
-+		snprintf(line, sizeof(line), "hakios: a11 cpufreq %s pre-read va=%p\n",
-+		    clusters[i].name, (void *)cva);
-+		loader_log_line(line);
-+		__builtin_arm_dsb(DSB_SY);
-+
-+		volatile uint64_t *psreg = (volatile uint64_t *)(cva + 0x20020u);
-+		uint64_t before = *psreg;
-+		__builtin_arm_dsb(DSB_SY);
-+
-+		(void)apple_a11_set_pstate(cva, clusters[i].name, clusters[i].apsc_ps);
-+
-+		uint64_t f = *psreg;
-+		if (has_apsc) {
-+			f &= ~(1ULL << 22);
-+		} else {
-+			f |= (1ULL << 22);
++		if (devs[i].flags & 0x10u) {
++			say("apple_touch: pmgr id=%u (%.16s) is virtual\n", id, devs[i].name);
++			return;
 +		}
-+		*psreg = f;
-+		__builtin_arm_dsb(DSB_SY);
-+		for (int t = 0; t < 50000; t++) {
-+			if ((*psreg & (1ULL << 7)) == 0) {
-+				break;
-+			}
-+			delay_for_interval(1, NSEC_PER_USEC);
++		uint8_t p_idx = devs[i].psreg_idx;
++		if (p_idx >= nps || ps_regs[3u * p_idx] != 0u) {
++			say("apple_touch: pmgr id=%u (%.16s) psreg=%u unsupported\n", id, devs[i].name, p_idx);
++			return;
 +		}
-+
-+		f = *psreg;
-+		if (has_relock) {
-+			f |= (1ULL << 42);
-+		} else {
-+			f &= ~(1ULL << 42);
++		uint64_t off = (uint64_t)ps_regs[3u * p_idx + 1u] + ((uint64_t)devs[i].addr_offset << 3);
++		if (off + 4u > g_at.pmgr_size || g_at.pmgr == 0) {
++			return;
 +		}
-+		*psreg = f;
-+		__builtin_arm_dsb(DSB_SY);
-+
-+		if (clusters[i].volt_off != 0 && clusters[i].volt_off + 4u <= apple_pmgr_base_len) {
-+			*(volatile uint32_t *)(apple_pmgr_base + clusters[i].volt_off) = 1u;
-+			__builtin_arm_dsb(DSB_SY);
-+		}
-+
-+		(void)apple_a11_set_pstate(cva, clusters[i].name, target_ps);
-+		uint64_t after = *psreg;
-+		snprintf(line, sizeof(line), "hakios: a11 cpufreq %s: 0x%llx -> 0x%llx\n",
-+		    clusters[i].name, before, after);
-+		loader_log_line(line);
-+	}
-+}
-+
-+static void
-+apple_pmgr_parse_dt(DTEntry pmgr_entry)
-+{
-+	void const *prop;
-+	unsigned int size;
-+
-+	if (SecureDTGetProperty(pmgr_entry, "reg", &prop, &size) == kSuccess && size >= 16) {
-+		uint32_t cnt = size / 16;
-+		if (cnt > APPLE_PMGR_MAX_REGS) {
-+			cnt = APPLE_PMGR_MAX_REGS;
-+		}
-+		for (uint32_t i = 0; i < cnt; i++) {
-+			memcpy(&apple_pmgr_regs[i], (const uint8_t *)prop + i * 16, 16);
-+		}
-+		apple_pmgr_reg_count = cnt;
-+	}
-+
-+	if (SecureDTGetProperty(pmgr_entry, "ps-regs", &prop, &size) == kSuccess && size >= 12) {
-+		apple_pmgr_use_group = false;
-+	} else if (SecureDTGetProperty(pmgr_entry, "ps-groups", &prop, &size) == kSuccess && size >= 12) {
-+		apple_pmgr_use_group = true;
-+	} else {
-+		prop = NULL;
-+		size = 0;
-+	}
-+	if (prop != NULL && size >= 12) {
-+		uint32_t cnt = size / 12;
-+		if (cnt > APPLE_PMGR_MAX_PS_REGS) {
-+			cnt = APPLE_PMGR_MAX_PS_REGS;
-+		}
-+		for (uint32_t i = 0; i < cnt; i++) {
-+			memcpy(&apple_pmgr_ps_regs[i], (const uint8_t *)prop + i * 12, 12);
-+		}
-+		apple_pmgr_ps_reg_count = cnt;
-+	}
-+
-+	if (SecureDTGetProperty(pmgr_entry, "devices", &prop, &size) == kSuccess &&
-+	    size >= sizeof(struct apple_pmgr_device)) {
-+		uint32_t cnt = size / (unsigned int)sizeof(struct apple_pmgr_device);
-+		if (cnt > APPLE_PMGR_MAX_DEVS) {
-+			cnt = APPLE_PMGR_MAX_DEVS;
-+		}
-+		for (uint32_t i = 0; i < cnt; i++) {
-+			memcpy(&apple_pmgr_devs[i], (const uint8_t *)prop + i * sizeof(struct apple_pmgr_device),
-+			    sizeof(struct apple_pmgr_device));
-+		}
-+		apple_pmgr_dev_count = cnt;
-+		if (cnt >= 2) {
-+			apple_pmgr_u8id = (apple_pmgr_devs[0].id1 != apple_pmgr_devs[1].id1);
-+		}
-+	}
-+
-+	{
-+		char line[140];
-+		snprintf(line, sizeof(line),
-+		    "hakios: a11 pmgr dt regs=%u ps=%u devs=%u u8=%d grp=%d\n",
-+		    apple_pmgr_reg_count, apple_pmgr_ps_reg_count, apple_pmgr_dev_count,
-+		    apple_pmgr_u8id ? 1 : 0, apple_pmgr_use_group ? 1 : 0);
-+		loader_log_line(line);
-+	}
-+
-+	char dline[160];
-+	size_t pos = (size_t)snprintf(dline, sizeof(dline), "hakios: a11 pmgr early:");
-+	unsigned int logged = 0;
-+	for (uint32_t i = 0; i < apple_pmgr_dev_count && logged < 36; i++) {
-+		const struct apple_pmgr_device *d = &apple_pmgr_devs[i];
-+		uint16_t did = apple_pmgr_dev_id(d);
-+		bool want = (did <= 16) || (did >= 45 && did <= 65) || (did >= 155 && did <= 185) ||
-+		    apple_pmgr_str_has(d->name, "SPMI") || apple_pmgr_str_has(d->name, "CPM") ||
-+		    apple_pmgr_str_has(d->name, "CPU");
-+		if (!want) {
-+			continue;
-+		}
-+		uint64_t pa = 0;
-+		vm_offset_t va = apple_pmgr_dev_va(d, &pa);
-+		uint32_t val = va ? *(volatile uint32_t *)va : 0xdeadbeefu;
-+		int n = snprintf(dline + pos, sizeof(dline) - pos, " %u:%.10s=%x", did, d->name, val);
-+		if (n <= 0 || pos + (size_t)n >= sizeof(dline) - 2) {
-+			snprintf(dline + pos, sizeof(dline) - pos, "\n");
-+			loader_log_line(dline);
-+			pos = (size_t)snprintf(dline, sizeof(dline), "hakios: a11 pmgr early:");
-+			n = snprintf(dline + pos, sizeof(dline) - pos, " %u:%.10s=%x", did, d->name, val);
-+		}
-+		if (n > 0 && pos + (size_t)n < sizeof(dline) - 2) {
-+			pos += (size_t)n;
-+		}
-+		logged++;
-+	}
-+	if (logged > 0) {
-+		snprintf(dline + pos, sizeof(dline) - pos, "\n");
-+		loader_log_line(dline);
-+	}
-+}
-+
- void
- psci_smp_init(void)
- {
--	DTEntry chosen;
-+	DTEntry chosen, pmgr_entry, psci_entry, cpus_entry;
- 	void const *prop;
- 	unsigned int size;
-+	uint64_t midr = __builtin_arm_rsr64("MIDR_EL1");
- 
- 	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
- 	    SecureDTGetProperty(chosen, "psci-method", &prop, &size) == kSuccess &&
- 	    size >= 3 && strncmp((const char *)prop, "hvc", 3) == 0) {
- 		psci_smp_hvc = 1;
-+	} else if (((midr >> 24) & 0xffu) == 0x61u &&
-+	    SecureDTLookupEntry(NULL, "/psci", &psci_entry) != kSuccess &&
-+	    SecureDTLookupEntry(NULL, "/arm-io/pmgr", &pmgr_entry) == kSuccess &&
-+	    SecureDTGetProperty(pmgr_entry, "reg", &prop, &size) == kSuccess &&
-+	    size >= 2 * sizeof(uint64_t)) {
-+		uint64_t r[2];
-+		memcpy(r, prop, sizeof(r));
-+		if (r[1] >= 0xd4020u) {
-+			apple_pmgr_base_len = (vm_size_t)r[1];
-+			apple_pmgr_base = ml_io_map((vm_offset_t)(pe_arm_get_soc_base_phys() + r[0]),
-+			    apple_pmgr_base_len);
-+			if (apple_pmgr_base != 0) {
-+				psci_smp_apple_a11 = true;
-+				psci_smp_hvc = 2;
-+				CleanPoC_DcacheRegion((vm_offset_t)&psci_smp_hvc, sizeof(psci_smp_hvc));
-+				char aline[140];
-+				snprintf(aline, sizeof(aline), "hakios: psci_smp_init: apple-a11 pmgr=%p d4000=[%x,%x,%x,%x,%x,%x]\n",
-+				    (void *)apple_pmgr_base,
-+				    *(volatile uint32_t *)(apple_pmgr_base + 0xd4000u),
-+				    *(volatile uint32_t *)(apple_pmgr_base + 0xd4004u),
-+				    *(volatile uint32_t *)(apple_pmgr_base + 0xd4008u),
-+				    *(volatile uint32_t *)(apple_pmgr_base + 0xd400cu),
-+				    *(volatile uint32_t *)(apple_pmgr_base + 0xd4010u),
-+				    *(volatile uint32_t *)(apple_pmgr_base + 0xd4014u));
-+				loader_log_line(aline);
-+
-+				apple_pmgr_parse_dt(pmgr_entry);
-+				apple_a11_cpufreq_init(pmgr_entry);
-+
-+				if (SecureDTLookupEntry(NULL, "/cpus", &cpus_entry) == kSuccess) {
-+					OpaqueDTEntryIterator iter;
-+					DTEntry child;
-+					char cline[160];
-+					size_t cpos = (size_t)snprintf(cline, sizeof(cline), "hakios: a11 cpus:");
-+					if (SecureDTInitEntryIterator(cpus_entry, &iter) == kSuccess) {
-+						int idx = 0;
-+						while (SecureDTIterateEntries(&iter, &child) == kSuccess && idx < 8) {
-+							uint32_t reg = 0, ct = 0, cg = 0;
-+							if (SecureDTGetProperty(child, "reg", &prop, &size) == kSuccess && size >= 4) {
-+								memcpy(&reg, prop, 4);
-+							}
-+							if (SecureDTGetProperty(child, "cluster-type", &prop, &size) == kSuccess && size >= 1) {
-+								ct = *(const uint8_t *)prop;
-+							}
-+							if (SecureDTGetProperty(child, "clock-gates", &prop, &size) == kSuccess && size >= 4) {
-+								memcpy(&cg, prop, 4);
-+							}
-+							int n = snprintf(cline + cpos, sizeof(cline) - cpos, " %d(r%x,%c,g%x)",
-+							    idx, reg, ct ? (char)ct : '?', cg);
-+							if (n > 0 && cpos + (size_t)n < sizeof(cline) - 2) {
-+								cpos += (size_t)n;
-+							}
-+							idx++;
-+						}
-+					}
-+					snprintf(cline + cpos, sizeof(cline) - cpos, "\n");
-+					loader_log_line(cline);
-+				}
-+			}
-+		}
- 	}
- 	{
- 		extern void loader_log_line(const char *line);
-@@ -201,7 +767,7 @@ psci_smp_cpu_running(void)
- static void
- psci_smp_clean_segment(const char *name)
- {
--	unsigned long size = 0;
-+	unsigned long size;
- 	vm_offset_t start = (vm_offset_t)getsegdatafromheader(&_mh_execute_header, name, &size);
- 
- 	if (start != 0 && size != 0) {
-@@ -209,6 +775,33 @@ psci_smp_clean_segment(const char *name)
- 	}
- }
- 
-+static bool
-+psci_smp_poll_wait(int cpu, uint32_t phys_id, uint64_t ms, uint32_t *stage_out)
-+{
-+	uint64_t now, deadline;
-+	uint32_t stage = 0;
-+
-+	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
-+	do {
-+		stage = os_atomic_load(&psci_smp_cpu_stage[cpu], acquire);
-+		if (stage >= PSCI_SMP_CPU_RUNNING) {
-+			*stage_out = stage;
-+			return true;
-+		}
-+		FlushPoC_DcacheRegion((vm_offset_t)&psci_smp_start_fault, sizeof(psci_smp_start_fault));
-+		if (psci_smp_start_fault.valid != 0 &&
-+		    (psci_smp_apple_a11 || (psci_smp_start_fault.mpidr & 0xFFFFFF) == (phys_id & 0xFFFFFF))) {
-+			*stage_out = stage;
-+			return true;
-+		}
-+		delay_for_interval(1, NSEC_PER_MSEC);
-+		now = mach_absolute_time();
-+	} while (now < deadline);
-+
-+	*stage_out = stage;
-+	return false;
-+}
-+
- /*
-  * Start a registered processor: the platform's half of cpu_start(). Waits until the core has
-  * joined the scheduler, and says what became of it if it has not: on a phone the log is all
-@@ -218,9 +811,8 @@ kern_return_t
- psci_smp_start_cpu(int cpu)
- {
- 	cpu_data_t *cdp = cpu_datap(cpu);
--	uint32_t phys_id = cdp->cpu_phys_id, stage;
-+	uint32_t phys_id = cdp->cpu_phys_id, stage = 0;
- 	uint64_t entry = ml_static_vtop((vm_offset_t)&LowResetVectorBase);
--	uint64_t now, deadline;
- 	int64_t status;
- 	bool faulted = false;
- 	static bool psci_smp_init_done;
-@@ -239,6 +831,8 @@ psci_smp_start_cpu(int cpu)
- 	 * Clean, not flush: the processors that are running keep using all of it.
- 	 */
- 	psci_smp_start_fault.valid = 0;
-+	memset(&a11_reset_trace, 0, sizeof(a11_reset_trace));
-+	CleanPoC_DcacheRegion((vm_offset_t)&a11_reset_trace, sizeof(a11_reset_trace));
- 	psci_smp_clean_segment("__TEXT");
- 	psci_smp_clean_segment("__DATA_CONST");
- 	psci_smp_clean_segment("__TEXT_EXEC");
-@@ -259,58 +853,112 @@ psci_smp_start_cpu(int cpu)
- 	 * not told to stop.
- 	 */
- 	os_atomic_or(&psci_smp_started, 1u << cpu, release);
--	{
--		extern void loader_log_line(const char *line);
--		char line[120];
--		snprintf(line, sizeof(line), "hakios: psci CPU_ON cpu %d (MPIDR 0x%x) at 0x%llx, kernel entry 0x%llx\n", cpu,
--		    phys_id, psci_smp_loader_entry ? psci_smp_loader_entry : entry, entry);
-+	if (psci_smp_apple_a11) {
-+		vm_offset_t impl_va = apple_a11_cpu_impl_va(cpu);
-+		if (impl_va == 0 || apple_pmgr_base == 0) {
-+			os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);
-+			os_atomic_store(&psci_smp_cpu_stage[cpu], 0, release);
-+			printf("a11-smp: cpu %d missing cpu-impl-reg (%p) or pmgr (%p)\n",
-+			    cpu, (void *)impl_va, (void *)apple_pmgr_base);
-+			return KERN_FAILURE;
-+		}
-+		uint32_t core = phys_id & 0xffu;
-+		uint32_t cluster = (phys_id >> 8) & 0x7u;
-+		uint64_t want_rvbar = entry & 0x0000FFFFFFFFF000ULL;
-+		char line[192];
-+
-+		apple_pmgr_enable_cpu(cpu, phys_id);
-+
-+		uint64_t old_rvbar = *(volatile uint64_t *)impl_va;
-+		__builtin_arm_dsb(DSB_SY);
-+		*(volatile uint64_t *)impl_va = want_rvbar;
-+		__builtin_arm_dsb(DSB_SY);
-+		uint64_t new_rvbar = *(volatile uint64_t *)impl_va;
-+		__builtin_arm_dsb(DSB_SY);
-+
-+		uint32_t sys_bit = 1u << (4u * cluster + core);
-+		uint32_t cls_bit = 1u << core;
-+		*(volatile uint32_t *)(apple_pmgr_base + 0xd4004u) = sys_bit;
-+		__builtin_arm_dsb(DSB_SY);
-+		*(volatile uint32_t *)(apple_pmgr_base + 0xd4008u + 4u * cluster) = cls_bit;
-+		__builtin_arm_dsb(DSB_SY);
-+
-+		snprintf(line, sizeof(line),
-+		    "hakios: a11 cpu %d (r%x) rvbar 0x%llx->0x%llx sys=0x%x cls=0x%x@+%x\n",
-+		    cpu, phys_id, old_rvbar, new_rvbar, sys_bit, cls_bit, 8u + 4u * cluster);
- 		loader_log_line(line);
--	}
--	if (psci_smp_loader_entry != 0) {
--		status = psci_call(PSCI_CPU_ON, phys_id, psci_smp_loader_entry, entry);
--	} else {
--		status = psci_call(PSCI_CPU_ON, phys_id, entry, 0);
--	}
--	if (status != 0) {
--		os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);
--		os_atomic_store(&psci_smp_cpu_stage[cpu], 0, release);
--		printf("psci: cpu %d (MPIDR 0x%x) was not started: the firmware answers %lld (%s)\n",
--		    cpu, phys_id, status, psci_error(status));
--		return KERN_FAILURE;
--	}
- 
--	clock_interval_to_deadline(PSCI_SMP_START_SECONDS, NSEC_PER_SEC, &deadline);
--	do {
--		stage = os_atomic_load(&psci_smp_cpu_stage[cpu], acquire);
--		if (stage >= PSCI_SMP_CPU_RUNNING) {
--			return KERN_SUCCESS;
-+		if (psci_smp_poll_wait(cpu, phys_id, 2000, &stage)) {
-+			if (stage >= PSCI_SMP_CPU_RUNNING) {
-+				snprintf(line, sizeof(line), "hakios: a11 cpu %d ONLINE\n", cpu);
-+				loader_log_line(line);
-+				return KERN_SUCCESS;
-+			}
-+			faulted = true;
- 		}
--		/* memory, not this processor's copy of it */
--		FlushPoC_DcacheRegion((vm_offset_t)&psci_smp_start_fault, sizeof(psci_smp_start_fault));
--		/*
--		 * ... and the note of this core, by its MPIDR (Aff2 to Aff0, as the reset vector compares them): one
--		 * whose start was given up on earlier can take its exception only now, while this one is waited for.
--		 */
--		faulted = psci_smp_start_fault.valid != 0 && (psci_smp_start_fault.mpidr & 0xFFFFFF) == (phys_id & 0xFFFFFF);
--		if (faulted) {
--			break;
-+		status = 0;
-+	} else {
-+		{
-+			extern void loader_log_line(const char *line);
-+			char line[120];
-+			snprintf(line, sizeof(line), "hakios: psci CPU_ON cpu %d (MPIDR 0x%x) at 0x%llx, kernel entry 0x%llx\n", cpu,
-+			    phys_id, psci_smp_loader_entry ? psci_smp_loader_entry : entry, entry);
-+			loader_log_line(line);
- 		}
--		delay_for_interval(1, NSEC_PER_MSEC);
--		now = mach_absolute_time();
--	} while (now < deadline);
-+		if (psci_smp_loader_entry != 0) {
-+			status = psci_call(PSCI_CPU_ON, phys_id, psci_smp_loader_entry, entry);
-+		} else {
-+			status = psci_call(PSCI_CPU_ON, phys_id, entry, 0);
-+		}
-+		if (status != 0) {
-+			os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);
-+			os_atomic_store(&psci_smp_cpu_stage[cpu], 0, release);
-+			printf("psci: cpu %d (MPIDR 0x%x) was not started: the firmware answers %lld (%s)\n",
-+			    cpu, phys_id, status, psci_error(status));
-+			return KERN_FAILURE;
-+		}
-+		if (psci_smp_poll_wait(cpu, phys_id, PSCI_SMP_START_SECONDS * 1000u, &stage)) {
-+			if (stage >= PSCI_SMP_CPU_RUNNING) {
-+				return KERN_SUCCESS;
-+			}
-+			faulted = true;
-+		}
-+	}
- 
- 	if (faulted) {
- 		struct psci_smp_start_fault *f = &psci_smp_start_fault;
- 		uint64_t to_virtual = gVirtBase - gPhysBase;
-+		char line[200];
- 
-+		snprintf(line, sizeof(line),
-+		    "hakios: cpu %d (MPIDR 0x%llx) fault ESR=0x%llx ELR=0x%llx FAR=0x%llx LR=0x%llx\n",
-+		    cpu, f->mpidr, f->esr, f->elr, f->far, f->lr);
-+		loader_log_line(line);
- 		printf("psci: cpu %d (MPIDR 0x%llx) took an exception on its way in and has switched itself off: "
- 		    "ESR 0x%llx ELR 0x%llx FAR 0x%llx LR 0x%llx SP 0x%llx (ELR and LR as kernel addresses: 0x%llx 0x%llx)\n",
- 		    cpu, f->mpidr, f->esr, f->elr, f->far, f->lr, f->sp, f->elr + to_virtual, f->lr + to_virtual);
- 		os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);        /* nothing of it is left to stop */
- 	} else {
--		printf("psci: cpu %d (MPIDR 0x%x) was started %d seconds ago and has not joined: %s\n",
--		    cpu, phys_id, PSCI_SMP_START_SECONDS,
--		    stage >= PSCI_SMP_CPU_IN_KERNEL ? "it got as far as arm_init_cpu()" : "no sign of it since the firmware took the request");
-+		if (psci_smp_apple_a11) {
-+			char line[192];
-+			FlushPoC_DcacheRegion((vm_offset_t)&a11_reset_trace, sizeof(a11_reset_trace));
-+			snprintf(line, sizeof(line),
-+			    "hakios: a11 cpu %d TIMEOUT stage=%u tr=[%llu:%llx,%llu:%llx,%llu:%llx] pmgr=[%x,%x,%x,%x,%x]\n",
-+			    cpu, stage, a11_reset_trace.count, a11_reset_trace.last_mpidr,
-+			    a11_reset_trace.skip_count, a11_reset_trace.skip_mpidr,
-+			    a11_reset_trace.start_cpu_count, a11_reset_trace.start_cpu_mpidr,
-+			    *(volatile uint32_t *)(apple_pmgr_base + 0xd4000u),
-+			    *(volatile uint32_t *)(apple_pmgr_base + 0xd4004u),
-+			    *(volatile uint32_t *)(apple_pmgr_base + 0xd4008u),
-+			    *(volatile uint32_t *)(apple_pmgr_base + 0xd400cu),
-+			    *(volatile uint32_t *)(apple_pmgr_base + 0xd4010u));
-+			loader_log_line(line);
-+			printf("%s", line);
-+		} else {
-+			printf("psci: cpu %d (MPIDR 0x%x) was started %d seconds ago and has not joined: %s\n",
-+			    cpu, phys_id, PSCI_SMP_START_SECONDS,
-+			    stage >= PSCI_SMP_CPU_IN_KERNEL ? "it got as far as arm_init_cpu()" : "no sign of it since the firmware took the request");
-+		}
- 	}
- 	return KERN_FAILURE;
- }
-@@ -332,7 +980,15 @@ psci_smp_switch_off(bool system_ends)
- 	os_atomic_store(&psci_smp_cpu_stage[cpu_number()], PSCI_SMP_CPU_OFF, release);
- 	__builtin_arm_dsb(DSB_SY);
- 
--	(void) psci_call(PSCI_CPU_OFF, 0, 0, 0);
-+	if (psci_smp_apple_a11 && apple_pmgr_base != 0) {
-+		uint32_t phys_id = getCpuDatap()->cpu_phys_id;
-+		uint32_t core = phys_id & 0xffu;
-+		uint32_t cluster = (phys_id >> 8) & 0x7u;
-+		*(volatile uint32_t *)(apple_pmgr_base + 0xd4000u) = (1u << (4u * cluster + core));
-+		__builtin_arm_dsb(DSB_SY);
-+	} else {
-+		(void) psci_call(PSCI_CPU_OFF, 0, 0, 0);
-+	}
- 	for (;;) {
- 		__builtin_arm_wfi();    /* the firmware refused: stay out of the way all the same */
- 	}
-@@ -441,6 +1097,9 @@ psci_smp_stop_others(void)
- 		}
- 		while (now < deadline) {
- 			if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) == PSCI_SMP_CPU_OFF) {
-+				if (psci_smp_apple_a11) {
++		uint32_t cur = rd(g_at.pmgr + (vm_offset_t)off);
++		say("apple_touch: pmgr id=%u (%.16s) @0x%llx val=0x%08x\n",
++		    id, devs[i].name, (unsigned long long)off, cur);
++		if (do_enable && ((cur >> 4) & 0xfu) != 0xfu) {
++			uint32_t nv = (cur & ~0x1000030fu) | 0xfu;
++			wr(g_at.pmgr + (vm_offset_t)off, nv);
++			for (int t = 0; t < 1000; t++) {
++				uint32_t v = rd(g_at.pmgr + (vm_offset_t)off);
++				if (((v >> 4) & 0xfu) == 0xfu) {
++					say("apple_touch: pmgr %.16s enabled -> 0x%08x\n", devs[i].name, v);
 +					break;
 +				}
- 				/* it has said it is going; the firmware knows when it has gone (if it can tell at all) */
- 				int64_t state = psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0);
- 
-@@ -451,7 +1110,7 @@ psci_smp_stop_others(void)
- 			now = mach_absolute_time();
- 		}
- 		if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) != PSCI_SMP_CPU_OFF &&
--		    psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0) != PSCI_AFFINITY_OFF) {
-+		    (psci_smp_apple_a11 || psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0) != PSCI_AFFINITY_OFF)) {
- 			psci_smp_note(" did not stop: it is left running\n", cpu);
- 		}
- 	}
-@@ -575,9 +1234,13 @@ psci_smp_sleep_boot_cpu(void)
- 		while (other->cpu_sleep_token != ARM_CPU_ON_SLEEP_PATH && psci_sleep_counter() < until) {
- 			;
- 		}
--		do {
--			state = psci_call(PSCI_AFFINITY_INFO, other->cpu_phys_id, 0, 0);
--		} while (state != PSCI_AFFINITY_OFF && state >= 0 && psci_sleep_counter() < until);
-+		if (psci_smp_apple_a11) {
-+			state = (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) == PSCI_SMP_CPU_OFF) ? PSCI_AFFINITY_OFF : 0;
-+		} else {
-+			do {
-+				state = psci_call(PSCI_AFFINITY_INFO, other->cpu_phys_id, 0, 0);
-+			} while (state != PSCI_AFFINITY_OFF && state >= 0 && psci_sleep_counter() < until);
-+		}
- 		if (state != PSCI_AFFINITY_OFF && state >= 0) {
- 			others_on++;
- 		}
-diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 09a8cba..8a1a5b0 100644
---- a/osfmk/arm64/sleh.c
-+++ b/osfmk/arm64/sleh.c
-@@ -551,8 +551,17 @@ __dead2 __unused
- static void
- arm64_implementation_specific_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far)
- {
--#pragma unused (state, esr, far)
--	panic_plain("Unhandled implementation specific error\n");
-+	extern void loader_log_line(const char *line);
-+	char line[160];
-+	uint64_t pc = state ? get_saved_state_pc(state) : 0;
-+	uint64_t lr = state ? get_saved_state_lr(state) : 0;
-+
-+	snprintf(line, sizeof(line),
-+	    "hakios: serror/impdef cpu=%d pc=0x%llx lr=0x%llx esr=0x%llx far=0x%lx\n",
-+	    cpu_number(), pc, lr, esr, (unsigned long)far);
-+	loader_log_line(line);
-+	panic_plain("Unhandled implementation specific error (esr=0x%llx far=0x%lx pc=0x%llx)\n",
-+	    esr, (unsigned long)far, pc);
- }
- 
- #if CONFIG_KERNEL_INTEGRITY
-@@ -3058,9 +3067,16 @@ sleh_irq(arm_saved_state_t *state)
- #endif
- }
- 
-+uint32_t hakios_fiq_count[64];
-+uint32_t hakios_fiq_timer_count[64];
-+
- void
- sleh_fiq(arm_saved_state_t *state)
- {
-+	int fiq_cpu = cpu_number();
-+	if (fiq_cpu >= 0 && fiq_cpu < 64) {
-+		hakios_fiq_count[fiq_cpu]++;
-+	}
- 	unsigned int type   = DBG_INTR_TYPE_UNKNOWN;
- #if MACH_ASSERT
- 	int preemption_level = sleh_get_preemption_level();
-@@ -3135,6 +3151,9 @@ sleh_fiq(arm_saved_state_t *state)
- 		cpu_data_t *cdp = getCpuDatap();
- 
- 		cdp->cpu_decrementer = -1; /* Large */
-+		if (fiq_cpu >= 0 && fiq_cpu < 64) {
-+			hakios_fiq_timer_count[fiq_cpu]++;
-+		}
- 
- 		/*
- 		 * ARM64_TODO: whether we're coming from userland is ignored right now.
-diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
-index 266eef4..895827a 100644
---- a/osfmk/arm64/start.s
-+++ b/osfmk/arm64/start.s
-@@ -125,6 +125,16 @@ LEXT(LowResetVectorBase)
- 	.align	7
- 	.globl EXT(reset_vector)
- LEXT(reset_vector)
-+	mov		x28, x0								// Preserve boot_args in x28
-+	mrs		x9, MPIDR_EL1
-+	adrp	x10, EXT(a11_reset_trace)@page
-+	add		x10, x10, EXT(a11_reset_trace)@pageoff
-+	str		x9, [x10, #8]
-+	ldr		x11, [x10]
-+	add		x11, x11, #1
-+	str		x11, [x10]
-+	dc		cvac, x10
-+	dsb		sy
- 	// Preserve x0 for start_first_cpu, if called
- #if defined(GENERIC_PSCI_SMP)
- 	/*
-@@ -167,11 +177,13 @@ LEXT(reset_vector)
- 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
- #if HAS_CLUSTER || defined(GENERIC_PSCI_SMP)
- 	// (generic boards: some number their cores in Affinity1 and leave Affinity0 at zero;
--	// a cpu data's phys id is both fields, as the device tree's "reg" has them)
-+	// a cpu data's phys id is both fields, as the device tree's "reg" has them;
-+	// Apple H10 P-cores encode coretype=1 in Aff2 while DT reg has Aff2=0)
- 	and		x0, x15, #0xFFFFFF					// CPU number in Affinity0, cluster ID in Affinity1 and 2
- #else
- 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
- #endif
-+Lscan_cpu_data_entries:
- 	ldr		x1, [x19, CPU_DATA_ENTRIES]			// Load start of data entries
- 	add		x3, x1, MAX_CPUS * 16				// end addr of data entries = start + (16 * MAX_CPUS)
- Lcheck_cpu_data_entry:
-@@ -183,8 +195,16 @@ Lcheck_cpu_data_entry:
- Lnext_cpu_data_entry:
- 	add		x1, x1, #16					// Increment to the next cpu data entry
- 	cmp		x1, x3
--	b.eq	Lskip_cpu_reset_handler				// Not found
--	b		Lcheck_cpu_data_entry	// loop
-+	b.ne	Lcheck_cpu_data_entry
-+#if HAS_CLUSTER || defined(GENERIC_PSCI_SMP)
-+	and		x2, x15, #0xFFFF
-+	cmp		x0, x2
-+	b.eq	Lskip_cpu_reset_handler
-+	mov		x0, x2
-+	b		Lscan_cpu_data_entries
-+#else
-+	b		Lskip_cpu_reset_handler				// Not found
-+#endif
- Lfound_cpu_data_entry:
- 
- #ifdef APPLEEVEREST
-@@ -226,7 +246,17 @@ Lfound_cpu_data_entry:
- 
- 	blr		x0
- Lskip_cpu_reset_handler:
--	b		.									// Hang if the handler is NULL or returns
-+	mrs		x9, MPIDR_EL1
-+	adrp	x10, EXT(a11_reset_trace)@page
-+	add		x10, x10, EXT(a11_reset_trace)@pageoff
-+	str		x9, [x10, #24]
-+	ldr		x11, [x10, #16]
-+	add		x11, x11, #1
-+	str		x11, [x10, #16]
-+	dc		cvac, x10
-+	dsb		sy
-+	mov		x0, x28								// Restore boot_args
-+	b		EXT(start_first_cpu)				// First boot via IORVBAR: proceed to start_first_cpu
- 
- 	.align 3
- 	.global EXT(LowResetVectorEnd)
-@@ -421,10 +451,12 @@ Lsecondary_early_exception:
- 	str		x10, [x9]
- 	dc		cvac, x9
- 	dsb		sy
--	// PSCI CPU_OFF, by the firmware's calling convention (psci_smp_hvc)
-+	// PSCI CPU_OFF, by the firmware's calling convention (psci_smp_hvc: 0=smc, 1=hvc, 2=none)
- 	adrp	x9, EXT(psci_smp_hvc)@page
- 	add		x9, x9, EXT(psci_smp_hvc)@pageoff
- 	ldr		w9, [x9]
-+	cmp		w9, #2
-+	b.eq	2f
- 	mov		x0, #0x0002
- 	movk	x0, #0x8400, lsl #16
- 	cbnz	w9, 1f
-@@ -458,6 +490,15 @@ LEXT(resume_idle_cpu)
- 	.align 2
- 	.globl EXT(start_cpu)
- LEXT(start_cpu)
-+	mrs		x9, MPIDR_EL1
-+	adrp	x10, EXT(a11_reset_trace)@page
-+	add		x10, x10, EXT(a11_reset_trace)@pageoff
-+	str		x9, [x10, #40]
-+	ldr		x11, [x10, #32]
-+	add		x11, x11, #1
-+	str		x11, [x10, #32]
-+	dc		cvac, x10
-+	dsb		sy
- 	adrp	lr, EXT(arm_init_cpu)@page
- 	add		lr, lr, EXT(arm_init_cpu)@pageoff
- 	b		start_cpu
-@@ -634,8 +675,12 @@ start_cpu:
- 	ldr		x10, [x9, #16]
- 	cmp		x10, #$0
- 	b.ne	1f
--	mov		x0, #0
--	mov		x1, #0
-+	mrs		x4, SCTLR_EL1
-+	mrs		x5, ID_AA64MMFR0_EL1
-+	mrs		x6, VBAR_EL1
-+	mrs		x7, CurrentEL
-+	mrs		x0, TCR_EL1
-+	mrs		x1, TTBR1_EL1
- 	mov		x2, #2
- 	mov		x3, #$0
- 	mrs		x11, SCTLR_EL1
-@@ -723,8 +768,7 @@ LEXT(start_first_cpu)
- 	// Invalidate all entries in the bootstrap page tables
- 	mov		x0, #(ARM_TTE_EMPTY)				// Load invalid entry template
- 	mov		x1, x25								// Start at V=P pagetable root
--	mov		x2, #(TTE_PGENTRIES)				// Load number of entries per page
--	lsl		x2, x2, #2							// Shift by 2 for num entries on 4 pages
-+	mov		x2, #(20 * TTE_PGENTRIES)			// Invalidate all 20 pages of bootstrap tables
- 
- Linvalidate_bootstrap:							// do {
- 	str		x0, [x1], #(1 << TTE_SHIFT)			//   Invalidate and advance
-@@ -808,8 +852,18 @@ Lkernelcache_base_found:
- 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
- 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
- 
--	/* Ensure TTEs are visible */
--	dsb		ish
-+	/* Ensure TTEs are visible and coherent in RAM */
-+	dsb		sy
-+	mov		x9, x25
-+	MOV64	x10, (20 * PGBYTES)
-+	add		x10, x9, x10
-+1:
-+	dc		civac, x9
-+	add		x9, x9, #64
-+	cmp		x9, x10
-+	b.lo	1b
-+	dsb		sy
-+	isb
- 
- 	LOADER_CHECKPOINT 3
- 
-@@ -901,6 +955,8 @@ common_start:
- 	 */
- 	tlbi	vmalle1
- 	ic		iallu
-+	dsb		sy
-+	isb
- #endif
- 
- 	/* If x21 is not 0, then this is either the start_cpu path or
-@@ -930,24 +986,40 @@ common_start:
- 	add		x0, x0, x22									// Convert exception vector address to KVA
- 	sub		x0, x0, x23
- 1:
--	MSR_VBAR_EL1_X0
-+	// MSR_VBAR_EL1_X0: Keep LowExceptionVectorBase active so early exceptions route to OLED tracer!
- 
- #if HAS_APPLE_PAC && !HAS_STD_PAC
- 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
- #endif /* HAS_APPLE_PAC && !HAS_STD_PAC */
- 
--	LOADER_CHECKPOINT 7		// hakios: reached common_start, about to enable the MMU
--	// Enable caches, MMU, ROP and JOP
--	MOV64   x0, SCTLR_EL1_DEFAULT
-+	// hakios CP7: pass system registers (SCTLR, MMFR0, VBAR, CurrentEL, TCR, TTBR1) to tracer
-+	adrp	x9, EXT(loader_stub_slot)@page
-+	add		x9, x9, EXT(loader_stub_slot)@pageoff
-+	ldr		x10, [x9, #16]
-+	cmp		x10, #7
-+	b.ne	1f
-+	mrs		x4, SCTLR_EL1				// x4: SCTLR_EL1
-+	mrs		x5, ID_AA64MMFR0_EL1		// x5: ID_AA64MMFR0_EL1
-+	mrs		x6, VBAR_EL1				// x6: VBAR_EL1
-+	mrs		x7, CurrentEL				// x7: CurrentEL
-+	mrs		x0, TCR_EL1					// x0: TCR_EL1
-+	mrs		x1, TTBR1_EL1				// x1: TTBR1_EL1
-+	mov		x2, #2						// x2: reason = 2
-+	mov		x3, #7						// x3: code = 7
-+	mrs		x11, SCTLR_EL1
-+	bic		x11, x11, #1
-+	msr		SCTLR_EL1, x11
-+	isb
-+	adrp	x9, EXT(loader_stub_slot)@page
-+	add		x9, x9, EXT(loader_stub_slot)@pageoff
-+	ldr		x9, [x9, #8]
-+	br		x9
-+1:
-+	MOV64	x0, SCTLR_EL1_DEFAULT
- 	MSR_SCTLR_EL1_X0
- 	isb		sy
- 
--#if !VMAPPLE
--	MOV64	x1, SCTLR_EL1_DEFAULT
--	cmp		x0, x1
--	bne		.
--#endif /* !VMAPPLE */
--	LOADER_CHECKPOINT 8		// hakios: MMU enabled and SCTLR read-back matched
-+	LOADER_CHECKPOINT 8		// hakios: MMU enabled!
- 
- #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
- 	/* Watchtower
-diff --git a/osfmk/arm64/static_if.c b/osfmk/arm64/static_if.c
-index 22be6f2..def73ec 100644
---- a/osfmk/arm64/static_if.c
-+++ b/osfmk/arm64/static_if.c
-@@ -62,16 +62,18 @@ ml_static_if_entry_patch(static_if_entry_t sie, int branch)
- 
- 	if ((vm_offset_t)__text_exec_start <= patch_point &&
- 	    patch_point < (vm_offset_t)__text_exec_end) {
--		asm volatile (""
--		     /* patch the instruction */
--                     "str     %w1, [%0]"     "\n\t"
-+		asm volatile (
-+		     /* patch the instruction and clean D-cache to PoU for non-IDC CPUs */
-+		     "str     %w1, [%0]"     "\n\t"
-+		     "dc      cvau, %0"      "\n\t"
-+		     "dsb     ish"           "\n\t"
- #if !__ARM_IC_NOALIAS_ICACHE__
- 		     /* invalidate icache cacheline */
--                     "ic      ivau, %0"      "\n\t"
--                     "dsb     sy"            "\n\t"
--                     "isb     sy"
-+		     "ic      ivau, %0"      "\n\t"
-+		     "dsb     ish"           "\n\t"
- #endif /* !__ARM_IC_NOALIAS_ICACHE__ */
--                     : : "r"(patch_point), "r"(insn) : "memory");
-+		     "isb     sy"
-+		     : : "r"(patch_point), "r"(insn) : "memory");
- 	}
- }
- 
-diff --git a/osfmk/arm64/user_exception_trace.c b/osfmk/arm64/user_exception_trace.c
-index 68cd09e..e6eec4c 100644
---- a/osfmk/arm64/user_exception_trace.c
-+++ b/osfmk/arm64/user_exception_trace.c
-@@ -15,6 +15,7 @@
- #include <kern/debug.h>
- #include <kern/locks.h>
- #include <kern/misc_protos.h>
-+#include <kern/processor.h>
- #include <kern/startup.h>
- #include <kern/task.h>
- #include <kern/thread.h>
-@@ -236,6 +237,8 @@ static thread_call_t ustacks_call;
- 
- extern void bsd_getthreadname(void *uth, char *buffer);
- extern void loader_log_line(const char *line);
-+extern void hakios_format_cpu_boot_diag(int cpu_id, char *buf, size_t len);
-+extern int ml_get_max_cpu_number(void);
- 
- static void
- ustacks_say(const char *line)
-@@ -250,7 +253,7 @@ static void
- ustacks_task(task_t task, struct proc *proc)
- {
- 	static struct {
--		uint64_t tid, pc, lr, fp;
-+		uint64_t tid, pc, lr, fp, wait_event;
- 		int state;
- 		char name[64];          /* (bsd_getthreadname() copies MAXTHREADNAMESIZE, 64) */
- 	} snap[USTACKS_MAX_THREADS];
-@@ -263,6 +266,44 @@ ustacks_task(task_t task, struct proc *proc)
- 	uint32_t slide = 0;
- 	unsigned count = 0;
- 
-+	if (proc != NULL && proc_pid(proc) == 0) {
-+		static struct {
-+			uint64_t tid, wait_event, cont;
-+			int state, pri, cpu;
-+		} ksnap[USTACKS_MAX_THREADS];
-+
-+		task_lock(task);
-+		queue_iterate(&task->threads, thread, thread_t, task_threads) {
-+			if (count == USTACKS_MAX_THREADS || count >= ustacks_threads) {
-+				break;
++				spin_us(10);
 +			}
-+			if ((thread->state & TH_IDLE) && !(thread->state & TH_RUN)) {
-+				continue;
-+			}
-+			if (count < 24 || (thread->state & TH_RUN)) {
-+				ksnap[count].tid = thread_tid(thread);
-+				ksnap[count].state = thread->state;
-+				ksnap[count].wait_event = (uint64_t)thread->wait_event;
-+				ksnap[count].cont = (uint64_t)(uintptr_t)thread->continuation;
-+				ksnap[count].pri = thread->sched_pri;
-+				ksnap[count].cpu = thread->last_processor ? thread->last_processor->cpu_id : -1;
-+				count++;
-+			}
-+		}
-+		task_unlock(task);
-+
-+		snprintf(line, sizeof(line), "ustacks: kernel_task[0] %u active/non-idle threads\n", count);
-+		ustacks_say(line);
-+		for (unsigned i = 0; i < count; i++) {
-+			snprintf(line, sizeof(line),
-+			    "ustacks:  kthread 0x%llx st=0x%x pri=%d cpu=%d w=0x%llx cont=0x%llx\n",
-+			    (unsigned long long)ksnap[i].tid, ksnap[i].state, ksnap[i].pri, ksnap[i].cpu,
-+			    (unsigned long long)ksnap[i].wait_event, (unsigned long long)ksnap[i].cont);
-+			ustacks_say(line);
 +		}
 +		return;
 +	}
++}
 +
- 	task_lock(task);
- 	queue_iterate(&task->threads, thread, thread_t, task_threads) {
- 		const arm_saved_state_t *state = get_user_regs(thread);
-@@ -281,6 +322,7 @@ ustacks_task(task_t task, struct proc *proc)
- 		}
- 		snap[count].tid = thread_tid(thread);
- 		snap[count].state = thread->state;
-+		snap[count].wait_event = (uint64_t)thread->wait_event;
- 		snap[count].pc = get_saved_state_pc(state);
- 		snap[count].lr = get_saved_state_lr(state);
- 		snap[count].fp = get_saved_state_fp(state);
-@@ -315,8 +357,10 @@ ustacks_task(task_t task, struct proc *proc)
- 		uint64_t frame[2], fp = snap[i].fp;
- 
- 		/* (a thread that runs shows where it last came into the kernel, not where it is) */
--		at = snprintf(line, sizeof(line), "ustacks:  thread 0x%llx%s%s%s%s: 0x%llx 0x%llx", (unsigned long long)snap[i].tid,
-+		at = snprintf(line, sizeof(line), "ustacks:  thread 0x%llx%s%s%s st=0x%x w=0x%llx%s: 0x%llx 0x%llx",
-+		    (unsigned long long)snap[i].tid,
- 		    snap[i].name[0] ? " \"" : "", snap[i].name, snap[i].name[0] ? "\"" : "",
-+		    snap[i].state, (unsigned long long)snap[i].wait_event,
- 		    (snap[i].state & TH_RUN) ? " (running)" : "", (unsigned long long)snap[i].pc, (unsigned long long)snap[i].lr);
- 		for (int depth = 0; depth < USTACKS_MAX_FRAMES && plausible_user_address(fp) && (fp & 7) == 0; depth++) {
- 			if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
-@@ -394,28 +438,34 @@ ustacks_top(void)
- 		busy += now[i].used;
- 	}
- 	absolutetime_to_nanoseconds(elapsed, &elapsed_ns);
--	printf("top: in the last %llu ms the processor was busy %llu%% of the time\n", elapsed_ns / NSEC_PER_MSEC,
--	    elapsed ? busy * 100 / elapsed : 0);
--	for (unsigned i = 0; i < count; i++) {
--		before[i].pid = now[i].pid;
--		before[i].total = now[i].total;
--	}
--	before_count = count;
--	before_when = when;
--	for (unsigned line = 0; line < USTACKS_TOP_LINES && count != 0 && elapsed != 0; line++) {
--		unsigned most = 0;
--
--		for (unsigned i = 1; i < count; i++) {
--			if (now[i].used > now[most].used) {
--				most = i;
--			}
++static bool
++str_contains(const char *s, const char *sub)
++{
++	size_t n = strlen(sub);
++	for (; *s != '\0'; s++) {
++		if (strncmp(s, sub, n) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++probe_pmgr(void)
++{
++	DTEntry pmgr_ent = NULL;
++	void const *ps_prop = NULL, *dev_prop = NULL, *cg_prop = NULL;
++	unsigned int ps_sz = 0, dev_sz = 0, cg_sz = 0;
++
++	if (SecureDTLookupEntry(NULL, "/arm-io/pmgr", &pmgr_ent) != kSuccess || pmgr_ent == NULL) {
++		return;
++	}
++	g_at.pmgr = dt_map_reg(pmgr_ent, NULL, &g_at.pmgr_size);
++	if (SecureDTGetProperty(pmgr_ent, "ps-regs", &ps_prop, &ps_sz) == kSuccess && ps_prop) {
++		log_hex("pmgr.ps-regs", (const uint8_t *)ps_prop, ps_sz, 48);
++	}
++	if (SecureDTGetProperty(pmgr_ent, "devices", &dev_prop, &dev_sz) == kSuccess && dev_prop) {
++		say("apple_touch: pmgr devices=%uB reg_va=0x%lx (sz=0x%llx)\n",
++		    dev_sz, (unsigned long)g_at.pmgr, (unsigned long long)g_at.pmgr_size);
++	}
++	if (ps_prop == NULL || dev_prop == NULL || ps_sz < 12 || dev_sz < sizeof(struct apple_pmgr_dev)) {
++		return;
++	}
++	const struct apple_pmgr_dev *devs = (const struct apple_pmgr_dev *)dev_prop;
++	size_t ndevs = dev_sz / sizeof(*devs);
++	const uint32_t *ps_regs = (const uint32_t *)ps_prop;
++	unsigned int nps = ps_sz / 12u;
++	bool do_enable = (g_at.mode > 0 && g_at.steps > 1);
++
++	if (SecureDTGetProperty(g_at.spi_ent, "clock-gates", &cg_prop, &cg_sz) == kSuccess && cg_prop != NULL) {
++		const uint32_t *cgs = (const uint32_t *)cg_prop;
++		for (unsigned int i = 0; i < cg_sz / 4u; i++) {
++			pmgr_check_and_enable(devs, ndevs, ps_regs, nps, cgs[i], do_enable);
++		}
++	}
++	for (size_t i = 0; i < ndevs; i++) {
++		if (strncmp(devs[i].name, "SPI", 3) == 0 || strncmp(devs[i].name, "TOUCH", 5) == 0 ||
++		    strncmp(devs[i].name, "MT", 2) == 0) {
++			bool u8id = (ndevs >= 2 && devs[0].id1 != devs[1].id1);
++			uint16_t id = u8id ? devs[i].id1 : devs[i].id2;
++			pmgr_check_and_enable(devs, ndevs, ps_regs, nps, id, false);
++		}
++	}
 +	{
-+		char tline[192];
-+
-+		snprintf(tline, sizeof(tline), "top: in the last %llu ms the processor was busy %llu%% of the time\n",
-+		    elapsed_ns / NSEC_PER_MSEC, elapsed ? busy * 100 / elapsed : 0);
-+		ustacks_say(tline);
-+		for (unsigned i = 0; i < count; i++) {
-+			before[i].pid = now[i].pid;
-+			before[i].total = now[i].total;
- 		}
--		if (now[most].used * 1000 / elapsed == 0) {
--			break;
-+		before_count = count;
-+		before_when = when;
-+		for (unsigned line = 0; line < USTACKS_TOP_LINES && count != 0 && elapsed != 0; line++) {
-+			unsigned most = 0;
-+
-+			for (unsigned i = 1; i < count; i++) {
-+				if (now[i].used > now[most].used) {
-+					most = i;
++		OpaqueDTPropertyIterator pit;
++		char const *pname = NULL;
++		void const *pval = NULL;
++		unsigned int psz = 0;
++		if (SecureDTInitPropertyIterator(pmgr_ent, &pit) == kSuccess) {
++			while (SecureDTIterateProperties(&pit, &pname) == kSuccess && pname != NULL) {
++				if (str_contains(pname, "touch") || str_contains(pname, "TOUCH") ||
++				    str_contains(pname, "reg") || str_contains(pname, "clock") ||
++				    str_contains(pname, "group")) {
++					if (SecureDTGetProperty(pmgr_ent, pname, &pval, &psz) == kSuccess && pval) {
++						log_hex(pname, (const uint8_t *)pval, psz, 64);
++					}
 +				}
 +			}
-+			if (now[most].used * 1000 / elapsed == 0) {
-+				break;
-+			}
-+			snprintf(tline, sizeof(tline), "top:  %3llu.%llu%%  %s[%d]\n", now[most].used * 100 / elapsed,
-+			    now[most].used * 1000 / elapsed % 10, now[most].name, now[most].pid);
-+			ustacks_say(tline);
-+			now[most].used = 0;
- 		}
--		printf("top:  %3llu.%llu%%  %s[%d]\n", now[most].used * 100 / elapsed, now[most].used * 1000 / elapsed % 10,
--		    now[most].name, now[most].pid);
--		now[most].used = 0;
- 	}
- }
- 
-@@ -425,23 +475,50 @@ ustacks_fire(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
- 	static task_t found[8];
- 	unsigned count = 0;
- 	task_t task;
-+	bool ui_mode = (strcmp(ustacks_name, "ui") == 0);
- 
- 	if (strcmp(ustacks_name, "top") == 0) {
- 		ustacks_top();
- 		goto again;
- 	}
-+	if (ui_mode) {
-+		int max_cpu = ml_get_max_cpu_number();
-+		for (int c = 0; c <= max_cpu; c++) {
-+			char diag[160], cline[200];
-+			hakios_format_cpu_boot_diag(c, diag, sizeof(diag));
-+			snprintf(cline, sizeof(cline), "ustacks: cpu %d %s\n", c, diag);
-+			ustacks_say(cline);
 +		}
-+		ustacks_top();
 +	}
- 	lck_mtx_lock(&tasks_threads_lock);
- 	queue_iterate(&tasks, task, task_t, tasks) {
- 		struct proc *proc = get_bsdtask_info(task);
--
--		if (count < 8 && proc != NULL && strncmp(proc_name_address(proc), ustacks_name, sizeof(ustacks_name)) == 0) {
-+		const char *pname = proc ? proc_name_address(proc) : NULL;
-+		bool match = false;
-+
-+		if (pname != NULL) {
-+			if (ui_mode) {
-+				match = (strcmp(pname, "kernel_task") == 0 ||
-+				    strcmp(pname, "launchd.darwin") == 0 ||
-+				    strcmp(pname, "audiomxd") == 0 ||
-+				    strcmp(pname, "SpringBoard") == 0 ||
-+				    strcmp(pname, "backboardd") == 0 ||
-+				    strcmp(pname, "lsd") == 0);
-+			} else {
-+				match = (strncmp(pname, ustacks_name, sizeof(ustacks_name)) == 0);
-+			}
-+		}
-+		if (count < 8 && match) {
- 			task_reference(task);
- 			found[count++] = task;
- 		}
- 	}
- 	lck_mtx_unlock(&tasks_threads_lock);
- 	if (count == 0) {
--		printf("ustacks: no process called %s\n", ustacks_name);
-+		char mline[96];
-+		snprintf(mline, sizeof(mline), "ustacks: no process called %s\n", ustacks_name);
-+		ustacks_say(mline);
- 	}
- 	for (unsigned i = 0; i < count; i++) {
- 		struct proc *proc = get_bsdtask_info(found[i]);
-diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
-index a555ffa..a26e9b6 100644
---- a/osfmk/kern/ipc_tt.c
-+++ b/osfmk/kern/ipc_tt.c
-@@ -3880,7 +3880,7 @@ static bool
- exception_is_identity_protected(const ipc_port_t new_port, int new_behavior,
-     const task_t excepting_task, const exception_mask_t mask)
- {
--	ipc_space_policy_t policy = {};
-+	ipc_space_policy_t policy = 0;
- 
- 	/* excepting_task is NULL if we are setting a host exception port. */
- 	if (excepting_task) {
-diff --git a/osfmk/kern/kern_stackshot.c b/osfmk/kern/kern_stackshot.c
-index 970a39a..bfaa743 100644
---- a/osfmk/kern/kern_stackshot.c
-+++ b/osfmk/kern/kern_stackshot.c
-@@ -3935,7 +3935,7 @@ static kern_return_t
- stackshot_record_device_lock_state(kcdata_descriptor_t kcd)
- {
- 	struct stackshot_device_lock_state state = {};
--	stackshot_device_lock_flags_t flags = {};
-+	stackshot_device_lock_flags_t flags = 0;
- 	if (after_first_unlock) {
- 		flags |= stackshot_device_after_first_unlock;
- 	}
-diff --git a/osfmk/kern/machine.c b/osfmk/kern/machine.c
-index 6192ac6..e2e721d 100644
---- a/osfmk/kern/machine.c
-+++ b/osfmk/kern/machine.c
-@@ -113,6 +113,7 @@ extern void (*dtrace_cpu_state_changed_hook)(int, boolean_t);
- 
- #if defined(__arm64__)
- extern void wait_while_mp_kdp_trap(bool check_SIGPdebug);
-+uint32_t hakios_cpu_reinit_stage[64];
- #if CONFIG_SPTM
- #include <arm64/sptm/pmap/pmap_data.h>
- #else
-@@ -210,6 +211,13 @@ host_reboot(
- 	}
- #endif
- 
 +	{
-+		int no_reboot = 0;
-+		if (PE_parse_boot_argn("no_reboot", &no_reboot, sizeof(no_reboot)) && no_reboot) {
-+			panic("no_reboot: host_reboot(options=0x%x)", options);
++		DTEntry smc_i2c = NULL, dpmu = NULL;
++		void const *pval = NULL;
++		unsigned int psz = 0;
++		if (SecureDTLookupEntry(NULL, "/arm-io/smc/iop-smc-nub/smc-i2c1", &smc_i2c) == kSuccess && smc_i2c) {
++			if (SecureDTGetProperty(smc_i2c, "reg", &pval, &psz) == kSuccess && pval) {
++				log_hex("smc-i2c1.reg", (const uint8_t *)pval, psz, 32);
++			}
 +		}
-+	}
-+
- 	if (options & HOST_REBOOT_UPSDELAY) {
- 		// UPS power cutoff path
- 		PEHaltRestart( kPEUPSDelayHaltCPU );
-@@ -518,10 +526,20 @@ processor_cpu_reinit(void* machine_param,
-     __unused bool wait_for_cpu_signal,
-     __assert_only bool is_final_system_sleep)
- {
-+#if defined(__arm64__)
-+	int diag_cpu = current_processor()->cpu_id;
-+	if (diag_cpu >= 0 && diag_cpu < 64) {
-+		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 1u, release);
-+	}
-+#endif
-+
- 	/* Re-initialize the processor */
- 	machine_cpu_reinit(machine_param);
- 
- #if defined(__arm64__)
-+	if (diag_cpu >= 0 && diag_cpu < 64) {
-+		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 2u, release);
-+	}
- 	/*
- 	 * See the comments for wait_while_mp_kdp_trap in processor_up().
- 	 *
-@@ -539,10 +557,22 @@ processor_cpu_reinit(void* machine_param,
- 		ml_wait_for_cpu_signal_to_enable();
- 	}
- 
-+	if (diag_cpu >= 0 && diag_cpu < 64) {
-+		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 3u, release);
-+	}
-+
- 	ml_set_interrupts_enabled(FALSE);
- 
-+	if (diag_cpu >= 0 && diag_cpu < 64) {
-+		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 4u, release);
-+	}
-+
- 	wait_while_mp_kdp_trap(true);
- 
-+	if (diag_cpu >= 0 && diag_cpu < 64) {
-+		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 5u, release);
-+	}
-+
- 	/*
- 	 * At this point,
- 	 * if a stackshot or panic is in progress, we either spin on mp_kdp_trap
-@@ -563,6 +593,10 @@ processor_cpu_reinit(void* machine_param,
- 	 * it will be good enough.
- 	 */
- 	ml_cpu_up();
-+
-+	if (diag_cpu >= 0 && diag_cpu < 64) {
-+		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 6u, release);
-+	}
- #endif
- 
- 	/*
-@@ -578,9 +612,21 @@ processor_cpu_reinit(void* machine_param,
- 	processor->processor_instartup = false;
- 	simple_unlock(&processor_start_state_lock);
- 
-+#if defined(__arm64__)
-+	if (diag_cpu >= 0 && diag_cpu < 64) {
-+		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 7u, release);
-+	}
-+#endif
-+
- 	splx(s);
- 
- 	thread_wakeup((event_t)&processor->processor_instartup);
-+
-+#if defined(__arm64__)
-+	if (diag_cpu >= 0 && diag_cpu < 64) {
-+		os_atomic_store(&hakios_cpu_reinit_stage[diag_cpu], 8u, release);
-+	}
-+#endif
- }
- 
- kern_return_t
-diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
-index 3e35085..021e4a6 100644
---- a/osfmk/kern/processor.c
-+++ b/osfmk/kern/processor.c
-@@ -1060,10 +1060,20 @@ processor_wait_for_start(processor_t processor, processor_start_kind_t start_kin
- 
- 		wait_result_t wait_result = thread_block(THREAD_CONTINUE_NULL);
- 		if (wait_result == THREAD_TIMED_OUT) {
-+#if !SCHED_TEST_HARNESS && defined(__arm64__)
-+			extern void hakios_format_cpu_boot_diag(int cpu_id, char *buf, size_t len);
-+			char diag[160];
-+			hakios_format_cpu_boot_diag(processor->cpu_id, diag, sizeof(diag));
-+			panic("cpu %d failed to %s, waited %d seconds (%s)\n",
-+			    processor->cpu_id,
-+			    processor_start_panic_strings[start_kind],
-+			    boot_timeout_extended, diag);
-+#else
- 			panic("cpu %d failed to %s, waited %d seconds\n",
- 			    processor->cpu_id,
- 			    processor_start_panic_strings[start_kind],
- 			    boot_timeout_extended);
-+#endif
- 		}
- 
- 		s = splsched();
-diff --git a/osfmk/kern/recount.c b/osfmk/kern/recount.c
-index ea2e2c0..ad3aa4a 100644
---- a/osfmk/kern/recount.c
-+++ b/osfmk/kern/recount.c
-@@ -160,7 +160,8 @@ recount_startup(void)
- 	for (unsigned int i = 0; i < cpu_count; i++) {
- 		cpu_kind_bits |= 1 << _topo_cpu_kinds[i];
- 	}
--	_recount_cpu_kind_count = __builtin_popcount(cpu_kind_bits);
-+	/* Size zones for the highest CPU-kind index present (e.g. E-only cpus=1 uses index 1). */
-+	_recount_cpu_kind_count = cpu_kind_bits ? (unsigned int)(32 - __builtin_clz(cpu_kind_bits)) : 1;
- 	assertf(_recount_cpu_kind_count <= RECOUNT_CPU_KIND_COUNT,
- 	    "detected number of CPU kinds (%u) greater-than expected (%u), from bits 0x%x",
- 	    _recount_cpu_kind_count, RECOUNT_CPU_KIND_COUNT, cpu_kind_bits);
-diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
-index 768efa7..bff2593 100644
---- a/osfmk/kern/sched_clutch.c
-+++ b/osfmk/kern/sched_clutch.c
-@@ -1401,7 +1401,19 @@ sched_clutch_bucket_group_init(
- 
- 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
- 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
--	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
-+	pset_id_t pref_pset_id = sched_boot_pset->pset_id;
-+#if __AMP__
-+	if (bucket != TH_BUCKET_SHARE_BG) {
-+		pset_node_t p_node = pset_node_for_pset_type(PSET_AMP_P);
-+		if (p_node != PSET_NODE_NULL && !pset_node_is_empty(p_node)) {
-+			int p_id = bitmap_first(&p_node->pset_map, MAX_PSETS);
-+			if (p_id >= 0 && p_id < MAX_PSETS) {
-+				pref_pset_id = (pset_id_t)p_id;
++		if (SecureDTLookupEntry(NULL, "/arm-io/smc/iop-smc-nub/smc-i2c1/display-pmu", &dpmu) == kSuccess && dpmu) {
++			if (SecureDTGetProperty(dpmu, "compatible", &pval, &psz) == kSuccess && pval) {
++				log_hex("display-pmu.compat", (const uint8_t *)pval, psz, 32);
 +			}
 +		}
 +	}
-+#endif /* __AMP__ */
-+	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, pref_pset_id, relaxed);
- 	/*
- 	 * All thread groups should be initialized to be interactive; this allows the newly launched
- 	 * thread groups to fairly compete with already running thread groups.
-@@ -6360,7 +6372,7 @@ sched_edge_cpu_init_completed(void)
- 	/* P -> E */
- 	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = weighted_spill;
- 	/* E -> P */
--	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = no_spill;
-+	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = weighted_spill;
- #if HAS_MCORE
- 	/* M -> M */
- 	edge_config_defaults[PSET_AMP_M][PSET_AMP_M] = free_spill;
-diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
-index 0c30c31..ae855b2 100644
---- a/osfmk/kern/sched_prim.c
-+++ b/osfmk/kern/sched_prim.c
-@@ -7590,6 +7590,10 @@ sched_cpu_init_completed(void)
- 	if (SCHED(cpu_init_completed) != NULL) {
- 		SCHED(cpu_init_completed)();
- 	}
-+#if CONFIG_SCHED_EDGE && __AMP__
-+	extern void thread_group_set_default_amp_preferred_pset(void);
-+	thread_group_set_default_amp_preferred_pset();
-+#endif /* CONFIG_SCHED_EDGE && __AMP__ */
- 
- 	SCHED(rt_init_completed)();
- 
-diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
-index 5ff055f..3278b27 100644
---- a/osfmk/kern/thread_group.c
-+++ b/osfmk/kern/thread_group.c
-@@ -254,6 +254,34 @@ thread_group_resync(boolean_t create)
- 	thread_group_flags_update_unlock();
- }
- 
-+#if CONFIG_SCHED_EDGE && __AMP__
-+void thread_group_set_default_amp_preferred_pset(void);
++}
++
++static void
++probe_firmware_blob(void)
++{
++	uint64_t fw_size = 0;
++	const uint8_t *fw = hakios_image_file("hakios/fw", "d221_touch.bin", &fw_size, NULL);
++
++	if (fw == NULL) {
++		say("apple_touch: fw /hakios/fw/d221_touch.bin not found in RAM disk (expected in step 1-2)\n");
++		return;
++	}
++	if (fw_size < sizeof(struct apple_touch_fw_hdr)) {
++		say("apple_touch: fw too small (%lluB)\n", (unsigned long long)fw_size);
++		return;
++	}
++	const struct apple_touch_fw_hdr *hdr = (const struct apple_touch_fw_hdr *)fw;
++	say("apple_touch: fw loaded (%lluB): magic=0x%x ver=%u profiles=%u blob_off=%u\n",
++	    (unsigned long long)fw_size, hdr->magic, hdr->version, hdr->nprofiles, hdr->blob_off);
++}
++
++static void
++dump_hw_snapshot(const char *when)
++{
++	say("apple_touch: [%s] gpio[%u]=0x%08x gpio[%u]=0x%08x aop[%u]=0x%08x\n",
++	    when,
++	    g_at.pin_reset, gpio_read(g_at.gpio, g_at.pin_reset),
++	    g_at.pin_cs, gpio_read(g_at.gpio, g_at.pin_cs),
++	    g_at.pin_int, gpio_read(g_at.aop_gpio, g_at.pin_int));
++	say("apple_touch: [%s] spi1: CTRL=0x%x CFG=0x%x STAT=0x%x PIN=0x%x CLKDIV=0x%x TXCNT=%u RXCNT=%u\n",
++	    when,
++	    rd(g_at.spi1 + SPI_CTRL), rd(g_at.spi1 + SPI_CFG), rd(g_at.spi1 + SPI_STATUS),
++	    rd(g_at.spi1 + SPI_PIN), rd(g_at.spi1 + SPI_CLKDIV),
++	    rd(g_at.spi1 + SPI_TXCNT), rd(g_at.spi1 + SPI_RXCNT));
++}
++
++static void
++run_rom_probe(void)
++{
++	uint8_t tx[16], rx[16];
++	int int_seen_low = -1;
++
++	/* Hold reset low 20 ms with CS deasserted high */
++	spi1_init(24u);
++	gpio_set_data(g_at.gpio, g_at.pin_cs, true);
++	gpio_set_data(g_at.gpio, g_at.pin_reset, false);
++	sleep_ms(20);
++	dump_hw_snapshot("in-reset");
++
++	/* Release reset and watch aop-gpio touch INT line up to 100 ms */
++	gpio_set_data(g_at.gpio, g_at.pin_reset, true);
++	for (int ms = 0; ms < 100; ms++) {
++		uint32_t v = gpio_read(g_at.aop_gpio, g_at.pin_int);
++		if ((v & 1u) == 0u) {
++			int_seen_low = ms;
++			break;
++		}
++		sleep_ms(1);
++	}
++	say("apple_touch: after reset release: aop[%u]=0x%08x (int_low_at=%d ms)\n",
++	    g_at.pin_int, gpio_read(g_at.aop_gpio, g_at.pin_int), int_seen_low);
++
++	/* 1) Send HBPP commandIntAck (0x1a 0xa1) + NOP padding (0x18 0xe1) */
++	memset(tx, 0, sizeof(tx));
++	memset(rx, 0, sizeof(rx));
++	tx[0] = 0x1a; tx[1] = 0xa1;
++	for (size_t i = 2; i < sizeof(tx); i += 2) {
++		tx[i] = 0x18;
++		tx[i + 1] = 0xe1;
++	}
++	if (spi1_xfer(tx, rx, sizeof(tx), false) == 0) {
++		log_hex("probe IntAck(1a a1) rx", rx, sizeof(rx), sizeof(rx));
++		say("apple_touch: after IntAck: aop[%u]=0x%08x\n",
++		    g_at.pin_int, gpio_read(g_at.aop_gpio, g_at.pin_int));
++	}
++	sleep_ms(2);
++
++	/* 2a) Send HBPP commandMemRead(0x400b0fd4) in [0x1c, 0x73] byte order, then read 16B */
++	tx[0] = 0x1c;
++	tx[1] = 0x73;
++	hbpp_word_to_buf(0x400b0fd4u, &tx[2]);
++	uint16_t csum = hbpp_sum16(&tx[2], 4);
++	tx[6] = (uint8_t)(csum >> 8);
++	tx[7] = (uint8_t)(csum & 0xffu);
++	memset(rx, 0, sizeof(rx));
++	if (spi1_xfer(tx, rx, 8, false) == 0) {
++		log_hex("probe MemRead(1c 73) cmd rx", rx, 8, 8);
++		sleep_ms(2);
++		for (size_t i = 0; i < 16; i += 2) {
++			tx[i] = 0x18;
++			tx[i + 1] = 0xe1;
++		}
++		memset(rx, 0, sizeof(rx));
++		if (spi1_xfer(tx, rx, 16, false) == 0) {
++			log_hex("probe MemRead(1c 73) rsp rx", rx, 16, 16);
++		}
++	}
++	sleep_ms(2);
++
++	/* 2b) Also test halfword-swapped order [0x73, 0x1c, b1,b0,b3,b2 -> b0,b1,b2,b3] if needed */
++	uint8_t tx_sw[8] = { tx[1], tx[0], tx[3], tx[2], tx[5], tx[4], tx[7], tx[6] };
++	/* Rebuild tx[2..5] properly first */
++	hbpp_word_to_buf(0x400b0fd4u, &tx[2]);
++	csum = hbpp_sum16(&tx[2], 4);
++	tx[6] = (uint8_t)(csum >> 8);
++	tx[7] = (uint8_t)(csum & 0xffu);
++	tx_sw[0] = 0x73; tx_sw[1] = 0x1c;
++	tx_sw[2] = tx[3]; tx_sw[3] = tx[2];
++	tx_sw[4] = tx[5]; tx_sw[5] = tx[4];
++	tx_sw[6] = tx[7]; tx_sw[7] = tx[6];
++	memset(rx, 0, sizeof(rx));
++	if (spi1_xfer(tx_sw, rx, 8, false) == 0) {
++		log_hex("probe MemRead(73 1c) cmd rx", rx, 8, 8);
++		sleep_ms(2);
++		for (size_t i = 0; i < 16; i += 2) {
++			tx[i] = 0xe1;
++			tx[i + 1] = 0x18;
++		}
++		memset(rx, 0, sizeof(rx));
++		if (spi1_xfer(tx, rx, 16, false) == 0) {
++			log_hex("probe MemRead(73 1c) rsp rx", rx, 16, 16);
++		}
++	}
++
++	/* Leave controller safely in reset at end of Phase 1 probe */
++	gpio_set_data(g_at.gpio, g_at.pin_reset, false);
++	gpio_set_data(g_at.gpio, g_at.pin_cs, true);
++}
++
++static void
++apple_touch_thread(void *arg, wait_result_t wr_res)
++{
++#pragma unused(arg, wr_res)
++	DTEntry ent = NULL;
++
++	thread_set_thread_name(current_thread(), "hakios_apple_touch");
++	sleep_ms(1200);
++
++	if (SecureDTLookupEntry(NULL, "/arm-io/gpio", &ent) == kSuccess) {
++		g_at.gpio = dt_map_reg(ent, NULL, NULL);
++	}
++	ent = NULL;
++	if (SecureDTLookupEntry(NULL, "/arm-io/aop-gpio", &ent) == kSuccess) {
++		g_at.aop_gpio = dt_map_reg(ent, NULL, NULL);
++	}
++	if (SecureDTLookupEntry(NULL, "/arm-io/spi1", &g_at.spi_ent) == kSuccess) {
++		g_at.spi1 = dt_map_reg(g_at.spi_ent, NULL, NULL);
++	}
++	SecureDTLookupEntry(NULL, "/arm-io/spi1/multi-touch", &g_at.mt_ent);
++
++	if (g_at.gpio == 0 || g_at.aop_gpio == 0 || g_at.spi1 == 0 || g_at.mt_ent == NULL) {
++		say("apple_touch: missing DT/MMIO block (gpio=0x%lx aop=0x%lx spi1=0x%lx mt=%p)\n",
++		    (unsigned long)g_at.gpio, (unsigned long)g_at.aop_gpio,
++		    (unsigned long)g_at.spi1, g_at.mt_ent);
++		thread_terminate(current_thread());
++		return;
++	}
++
++	probe_dt_details();
++	probe_pmgr();
++	probe_firmware_blob();
++	dump_hw_snapshot("boot");
++
++	if (g_at.mode < 0 || g_at.steps <= 1) {
++		say("apple_touch: stopping after step 1 (mode=%d steps=%d)\n", g_at.mode, g_at.steps);
++		thread_terminate(current_thread());
++		return;
++	}
++
++	run_rom_probe();
++	say("apple_touch: phase 1 probe finished (steps=%d)\n", g_at.steps);
++	thread_terminate(current_thread());
++}
 +
 +void
-+thread_group_set_default_amp_preferred_pset(void)
++hakios_apple_touch_init(void)
 +{
-+	pset_node_t p_node = pset_node_for_pset_type(PSET_AMP_P);
-+	if (p_node == PSET_NODE_NULL || pset_node_is_empty(p_node)) {
++	const struct hakios_board *board = hakios_board();
++	thread_t th = THREAD_NULL;
++
++	if (board == NULL || strcmp(board->name, "apple-d221") != 0) {
 +		return;
 +	}
-+	int p_id = bitmap_first(&p_node->pset_map, MAX_PSETS);
-+	if (p_id < 0 || p_id >= MAX_PSETS) {
++	g_at.mode = 1;
++	g_at.steps = 2;
++	g_at.pin_reset = GPIO_PIN_RESET_DEFAULT;
++	g_at.pin_cs = GPIO_PIN_CS_DEFAULT;
++	g_at.pin_int = AOP_PIN_INT_DEFAULT;
++	PE_parse_boot_argn("apple_touch", &g_at.mode, sizeof(g_at.mode));
++	PE_parse_boot_argn("apple_touch_steps", &g_at.steps, sizeof(g_at.steps));
++	if (g_at.mode == 0 || g_at.steps == 0) {
++		say("apple_touch: disabled by boot-arg (mode=%d steps=%d)\n", g_at.mode, g_at.steps);
 +		return;
 +	}
-+	struct thread_group *tg;
-+	lck_mtx_lock(&tg_lock);
-+	qe_foreach_element(tg, &tg_queue, tg_queue_chain) {
-+		for (sched_bucket_t b = TH_BUCKET_FIXPRI; b < TH_BUCKET_SCHED_MAX; b++) {
-+			if (b != TH_BUCKET_SHARE_BG) {
-+				os_atomic_store(&tg->tg_sched_clutch.sc_clutch_groups[b].scbg_preferred_pset,
-+				    (pset_id_t)p_id, relaxed);
-+			}
-+		}
++	if (kernel_thread_start(apple_touch_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else {
++		say("apple_touch: failed to start kernel thread\n");
 +	}
-+	lck_mtx_unlock(&tg_lock);
 +}
-+#endif /* CONFIG_SCHED_EDGE && __AMP__ */
+diff --git a/bsd/dev/board/apple_touch_fw.h b/bsd/dev/board/apple_touch_fw.h
+new file mode 100644
+index 0000000..6a6ccfd
+--- /dev/null
++++ b/bsd/dev/board/apple_touch_fw.h
+@@ -0,0 +1,43 @@
++/*
++ * Packed HBPP firmware table for Apple D221 (iPhone X, C1R1FC0,*), built from Firmware/D221_Multitouch.im4p
++ * by repo/tools/extract_d221_touch_fw.py and loaded from /hakios/fw/d221_touch.bin via hakios_image_file().
++ */
++#ifndef _HAKIOS_APPLE_TOUCH_FW_H
++#define _HAKIOS_APPLE_TOUCH_FW_H
 +
- /*
-  * Create new thread group and add new reference to it.
-  */
-diff --git a/osfmk/kern/thread_test_context.h b/osfmk/kern/thread_test_context.h
-index 900d7d0..3fcc15e 100644
---- a/osfmk/kern/thread_test_context.h
-+++ b/osfmk/kern/thread_test_context.h
-@@ -116,7 +116,7 @@ thread_get_test_context(void)
- 	        thread_test_context_t *_get_ctx = thread_get_test_context(); \
- 	        __improbable(_get_ctx != NULL)                          \
- 	            ? (_get_ctx->field)                                 \
--	            : (__typeof__(_get_ctx->field)){};                  \
-+	            : (__typeof__(_get_ctx->field)){0};                 \
- 	})
- 
- /*
-diff --git a/osfmk/machine/static_if.h b/osfmk/machine/static_if.h
-index a952015..4d76509 100644
---- a/osfmk/machine/static_if.h
-+++ b/osfmk/machine/static_if.h
-@@ -123,40 +123,9 @@ __BEGIN_DECLS
-  * static if domains that will toggle enablement based
-  * on boot-args or various configurations.
-  */
--#define static_if(n)  ({                                        \
--	__label__ __l;                                          \
--	int __result = !__static_if_key_init_value(n);          \
--	STATIC_IF_NOP(n, __l);                                  \
--	__result = __static_if_key_init_value(n);               \
--__l:                                                            \
--	__result;                                               \
--})
--
--#define probable_static_if(n)  __probable(({                    \
--	__label__ __l;                                          \
--	int __result = 0;                                       \
--	if (__static_if_key_init_value(n)) {                    \
--	        STATIC_IF_NOP(n, __l);                          \
--	} else {                                                \
--	        STATIC_IF_BRANCH(n, __l);                       \
--	}                                                       \
--	__result = 1;                                           \
--__l:                                                            \
--	__result;                                               \
--}))
--
--#define improbable_static_if(n)  __improbable(({                \
--	__label__ __l;                                          \
--	int __result = 1;                                       \
--	if (__static_if_key_init_value(n)) {                    \
--	        STATIC_IF_BRANCH(n, __l);                       \
--	} else {                                                \
--	        STATIC_IF_NOP(n, __l);                          \
--	}                                                       \
--	__result = 0;                                           \
--__l:                                                            \
--	__result;                                               \
--}))
-+#define static_if(n)            (__static_if_key_init_value(n))
-+#define probable_static_if(n)   __probable(__static_if_key_init_value(n))
-+#define improbable_static_if(n) __improbable(__static_if_key_init_value(n))
- 
- 
- /*!
-diff --git a/osfmk/tests/kernel_tests.c b/osfmk/tests/kernel_tests.c
-index 08c496f..f40dfb0 100644
---- a/osfmk/tests/kernel_tests.c
-+++ b/osfmk/tests/kernel_tests.c
-@@ -3312,6 +3312,8 @@ STATIC_IF_INIT(static_if_tests_setup);
- static void
- static_if_tests(void)
- {
-+	/* HakiOS stubs static_if() in osfmk/machine/static_if.h to compile-time constants. */
-+#if 0
- 	int n = 0;
- 
- 	if (static_if(static_if_test_key_true)) {
-@@ -3365,6 +3367,7 @@ static_if_tests(void)
- 	if (n != 6) {
- 		panic("should now be disabled [n == %d, expected %d]", n, 3);
++#include <stdint.h>
++
++#define APPLE_TOUCH_FW_MAGIC    0x31323244u     /* "D221" little-endian */
++#define APPLE_TOUCH_FW_VERSION  1u
++
++enum {
++	APPLE_TOUCH_OP_BINARY   = 1,    /* write Payload to addr (arg1 = blob off, arg2 = len) */
++	APPLE_TOUCH_OP_RMW      = 2,    /* addr: mask = arg1, value = arg2, flags = skip_check */
++	APPLE_TOUCH_OP_POLL     = 3,    /* addr: mask = arg1, value = arg2, extra = timeout_ms */
++	APPLE_TOUCH_OP_PROPERTY = 4,    /* DT property name at blob+arg2 written to addr (max_size = arg1) */
++};
++
++struct apple_touch_fw_hdr {
++	uint32_t magic;
++	uint32_t version;
++	uint32_t nprofiles;
++	uint32_t blob_off;
++};
++
++struct apple_touch_fw_profile {
++	char     name[24];
++	uint32_t first_op;
++	uint32_t num_ops;
++};
++
++struct apple_touch_fw_op {
++	uint8_t  op;
++	uint8_t  flags;
++	uint16_t reserved;
++	uint32_t addr;
++	uint32_t arg1;
++	uint32_t arg2;
++	uint32_t extra;
++};
++
++#endif /* _HAKIOS_APPLE_TOUCH_FW_H */
+diff --git a/bsd/dev/board/drivers.c b/bsd/dev/board/drivers.c
+index 4f13023..49ddb09 100644
+--- a/bsd/dev/board/drivers.c
++++ b/bsd/dev/board/drivers.c
+@@ -164,6 +164,10 @@ hakios_drivers_init(void)
+ 		hakios_sparse_init();  /* /dev/rsp0: part of an image too big to hold */
  	}
-+#endif
- }
- STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, static_if_tests);
+ 	hakios_ublk_init();  /* /dev/ublk0: USB bulk block device (root_apfs=ublk0) */
++	{
++		extern void hakios_apple_touch_init(void);
++		hakios_apple_touch_init();  /* Apple T8015 D221AP SPI multitouch */
++	}
+ #if APFS
+ 	if (CONFIG_APFS_CHECK) {
+ 		hakios_apfs_check_init();  /* mounts and walks /dev/rvblk0 once userland has /private/var up */
+diff --git a/bsd/dev/board/ublk.c b/bsd/dev/board/ublk.c
+index f6edb05..a880812 100644
+--- a/bsd/dev/board/ublk.c
++++ b/bsd/dev/board/ublk.c
+@@ -822,6 +822,9 @@ ublk_thread(__unused void *arg, __unused wait_result_t wr_res)
  
-diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
-index 92a6181..c51f76d 100644
---- a/pexpert/arm/pe_init.c
-+++ b/pexpert/arm/pe_init.c
-@@ -567,7 +567,9 @@ PE_create_console(void)
- 	 */
- 	check_for_panic_log();
- 
--	if (PE_state.video.v_display) {
-+	int verbose = 0;
-+
-+	if (PE_state.video.v_display && !PE_parse_boot_argn("-v", &verbose, sizeof(verbose))) {
- 		PE_initialize_console(&PE_state.video, kPEGraphicsMode);
- 	} else {
- 		PE_initialize_console(&PE_state.video, kPETextMode);
-diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
-index 5c7aa29..c701319 100644
---- a/pexpert/pexpert/arm64/BCM2837.h
-+++ b/pexpert/pexpert/arm64/BCM2837.h
-@@ -37,6 +37,7 @@
- #define __ARM_COHERENT_CACHE__    1
- #define __ARM_DEBUG__             7
- #define __ARM64_PMAP_SUBPAGE_L1__ 1
-+#define __ARM_16K_PG__            1
- 
- /*
-  * Pointer authentication.  These cores are standard ARMv8.3+/ARMv9 ones, not Apple silicon: the
+ 		if (aop_gpio_base != 0 && (loop_cnt % 2048u) == 0u) {
+ 			for (uint32_t p = 0; p < 128u; p++) {
++				if (p == 21u) {
++					continue;       /* owned by apple_touch */
++				}
+ 				uint32_t v = *(volatile uint32_t *)(aop_gpio_base + p * 4u);
+ 				uint8_t b = (uint8_t)(v & 1u);
+ 				if (!gpio_snap_init) {

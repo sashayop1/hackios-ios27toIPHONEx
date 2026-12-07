@@ -5,6 +5,8 @@ ios27/dyld-strip/
 ios27/*.log
 ios27/touch_cmd.txt
 ios27/ipsw/
+ios27/D221_Multitouch.im4p
+ios27/flashboot-tree/hakios/fw/
 *.ipsw
 *.dmg
 *.tar*

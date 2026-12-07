@@ -1,430 +1,203 @@
-diff --git a/darwin/tools/aea.py b/darwin/tools/aea.py
-index d743773..1b91a80 100755
---- a/darwin/tools/aea.py
-+++ b/darwin/tools/aea.py
-@@ -34,6 +34,9 @@ import urllib.error
- import urllib.parse
- import urllib.request
- import zlib
-+import ssl
-+
-+SSL_CTX = ssl._create_unverified_context()
- 
- from cryptography.hazmat.primitives import serialization
- from cryptography.hazmat.primitives.asymmetric import ec
-@@ -51,7 +54,7 @@ class Source:
-         self.url = where if where.startswith(('http://', 'https://')) else None
-         if self.url:
-             request = urllib.request.Request(self.url, method='HEAD')
--            with urllib.request.urlopen(request, timeout=120) as response:
-+            with urllib.request.urlopen(request, timeout=120, context=SSL_CTX) as response:
-                 self.size = int(response.headers['Content-Length'])
-         else:
-             self.file = open(where, 'rb')
-@@ -61,7 +64,7 @@ class Source:
-         """a file-like object reading START..END (inclusive)"""
-         if self.url:
-             request = urllib.request.Request(self.url, headers={'Range': f'bytes={start}-{end}'})
--            return urllib.request.urlopen(request, timeout=120)
-+            return urllib.request.urlopen(request, timeout=120, context=SSL_CTX)
-         self.file.seek(start)
-         return _Limited(self.file, end + 1 - start)
- 
-@@ -245,7 +248,8 @@ def symmetric_key(meta):
-     url = meta.get('com.apple.wkms.fcs-key-url', b'').decode(errors='replace')
-     if urllib.parse.urlsplit(url).scheme != 'https':
-         sys.exit(f'aea: the key URL is not https://: {url!r}')
--    with urllib.request.build_opener(HttpsOnly).open(url, timeout=60) as response:
-+    https_handler = urllib.request.HTTPSHandler(context=SSL_CTX)
-+    with urllib.request.build_opener(HttpsOnly, https_handler).open(url, timeout=60) as response:
-         private_key = serialization.load_pem_private_key(response.read(), None)
-     wrapped = json.loads(meta['com.apple.wkms.fcs-response'])
-     return hpke_open(private_key, base64.b64decode(wrapped['enc-request']), base64.b64decode(wrapped['wrapped-key']))
-@@ -282,7 +286,14 @@ def open_archive(source, name):
- 
- 
- def lzfse():
--    path = os.environ.get('LZFSE_LIB') or ctypes.util.find_library('lzfse')
-+    path = os.environ.get('LZFSE_LIB')
-+    if not path:
-+        for cand in ('/usr/local/lib/liblzfse.dylib', '/opt/homebrew/lib/liblzfse.dylib'):
-+            if os.path.exists(cand):
-+                path = cand
-+                break
-+        else:
-+            path = ctypes.util.find_library('lzfse')
-     if not path:
-         sys.exit('aea: no LZFSE library (Ubuntu: apt install liblzfse1; or LZFSE_LIB=PATH)')
-     lib = ctypes.CDLL(path)
-diff --git a/darwin/userland/env.sh b/darwin/userland/env.sh
-index b64a50a..2da17cb 100644
---- a/darwin/userland/env.sh
-+++ b/darwin/userland/env.sh
-@@ -48,7 +48,7 @@ if [ -x "$DARWIN_LD" ]; then
- else
- 	echo "no ld64 at $DARWIN_LD (theos' toolchain, or DARWIN_LD=FILE): ours are linked by ld64.lld, as arm64" >&2
- 	# (+pauth: for the assembler, the PAC instructions some of ours write by hand, which pacstrip then rewrites)
--	DYN="xnu-clang -arch arm64 -Xclang -target-feature -Xclang +pauth -isysroot $SDK -O1 -mios-version-min=16.0 -Wl,-fixup_chains"
-+	DYN="xnu-clang -arch arm64 -Xclang -target-feature -Xclang +pauth -isysroot $SDK -I$IOS_REPO/../sdk_fix -O1 -mios-version-min=16.0 -Wl,-fixup_chains"
- 	DARWIN_LLD=1
- fi
- export IOS OBJ BOARD LDID US SDK
-diff --git a/init/init.c b/init/init.c
-index 3215a55..252aa49 100644
---- a/init/init.c
-+++ b/init/init.c
-@@ -1172,7 +1172,7 @@ mount_var_apfs(void)
- static void
- mount_writable(void)
- {
--	static char skeleton[16384];
-+	static char skeleton[2097152];
- 	static const char *const markers[] = { "/private/var/db/diagnostics/.migrated",
- 		                               "/private/var/db/diagnostics/timesync/.migrated", "/private/var/db/uuidtext/.migrated" };
- 	int ok, fd, made = 0, files = 0;
-@@ -1193,7 +1193,7 @@ mount_writable(void)
- 
- 	/* the directories of the data volume, as listed in the template that ships with Darwin (darwin165/mkvarskel.py) */
- 	read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton));
--	for (char *line = skeleton; ok && *line;) {
-+	for (char *line = skeleton; *line;) {
- 		char *end = strchr(line, '\n'), *f[6];
- 		int count;
- 
-@@ -1203,15 +1203,13 @@ mount_writable(void)
- 		count = split_tabs(line, f, 6);
- 		if (count == 5 && f[0][0] == 'd') {
- 			int mode = (int)parse_number(f[1], 8);
--
--			/* (one that is there already is not a failure: a template with a directory twice once
--			 * stopped every line after it, and none of the files of ours were made) */
--			ok = (mkdir(f[4], mode) == 0 || errno == EEXIST) && chmod(f[4], mode) == 0 &&
-+			int dir_ok = (mkdir(f[4], mode) == 0 || errno == EEXIST) && chmod(f[4], mode) == 0 &&
- 			    chown(f[4], (int)parse_number(f[2], 10), (int)parse_number(f[3], 10)) == 0;
--			if (!ok) {
-+			if (!dir_ok) {
- 				printf("  %s: %s\n", f[4], strerror(errno));
-+			} else {
-+				made++;
- 			}
--			made++;
- 		} else if (count == 3 && f[0][0] == 'l') {
- 			symlink(f[1], f[2]);
- 		} else if (count == 6 && f[0][0] == 'f') {
-@@ -1230,6 +1228,8 @@ mount_writable(void)
- 		}
- 		line = end + 1;
- 	}
-+	mkdir("/private/var/log", 0755);
-+	mkdir("/private/var/log/com.apple.xpc.launchd", 0755);
- 	/*
- 	 * logd takes a log directory without this marker for one left by an
- 	 * older system, to be converted by logd_helper; these are brand new.
-diff --git a/init/stage0.c b/init/stage0.c
-index 48909e5..f131582 100644
---- a/init/stage0.c
-+++ b/init/stage0.c
-@@ -24,12 +24,11 @@ main(int argc, char **argv, char **envp)
- 		close(fd);
- 	}
- 
--	if (mount("apfs", "/hakios", MNT_RDONLY, (void *)"/dev/md1") != 0) {
--		printf("stage0: cannot mount /dev/md1 on /hakios: %s\n", strerror(errno));
--	} else {
-+	execve(init_argv[0], init_argv, envp);
-+	if (mount("apfs", "/hakios", MNT_RDONLY, (void *)"/dev/md1") == 0) {
- 		execve(init_argv[0], init_argv, envp);
--		printf("stage0: cannot run %s: %s\n", init_argv[0], strerror(errno));
- 	}
-+	printf("stage0: cannot run %s: %s\n", init_argv[0], strerror(errno));
- 	reboot(0x08 /* RB_HALT */);
- 	return 1;
- }
-diff --git a/kernel/build.sh b/kernel/build.sh
-index 942958a..980cd02 100755
---- a/kernel/build.sh
-+++ b/kernel/build.sh
-@@ -41,7 +41,7 @@ if [ "$HOST_OS" = Darwin ]; then
- 			XNU_CLANG_DIR=$(dirname "$(/usr/bin/xcrun --find clang)")
- 		fi
- 	fi
--	DARWIN_SDK=${DARWIN_SDK:-$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path)}
-+	DARWIN_SDK=${DARWIN_SDK:-$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || echo "$HAKIOS/../sdk/.cache/ios_stub_sdk")}
- 	TOOLCHAIN=${TOOLCHAIN:-apple}
- else
- 	export XNU_CLANG_DIR=${XNU_CLANG_DIR:-/usr/bin}
-@@ -145,10 +145,12 @@ apple)
- 	[ "$HOST_OS" = Darwin ] || die "TOOLCHAIN=apple is only available on macOS"
- 	log "Mach-O tools: Xcode's, from the iPhoneOS SDK"
- 	for t in nm otool strip lipo libtool nmedit ctf_insert codesign_allocate install_name_tool; do
--		tool=$(/usr/bin/xcrun --sdk iphoneos --find "$t") || die "Xcode does not provide $t"
-+		tool=$(/usr/bin/xcrun --sdk iphoneos --find "$t" 2>/dev/null || /usr/bin/xcrun --find "$t" 2>/dev/null || command -v "$t" || true)
-+		[ -n "$tool" ] && [ -x "$tool" ] || die "Xcode does not provide $t"
- 		link "$tool" "host/bin/$t"
- 	done
--	tool=$(/usr/bin/xcrun --sdk iphoneos --find ld) || die "Xcode does not provide ld"
-+	tool=$(/usr/bin/xcrun --sdk iphoneos --find ld 2>/dev/null || /usr/bin/xcrun --find ld 2>/dev/null || command -v ld || true)
-+	[ -n "$tool" ] && [ -x "$tool" ] || die "Xcode does not provide ld"
- 	link "$tool" host/bin/ld64
- 	;;
- cctools)
-diff --git a/kernel/deps/hostinc/xnu_clang_compat.h b/kernel/deps/hostinc/xnu_clang_compat.h
-index 8d280f4..0e368a9 100644
---- a/kernel/deps/hostinc/xnu_clang_compat.h
-+++ b/kernel/deps/hostinc/xnu_clang_compat.h
-@@ -20,5 +20,19 @@
- /* Apple's clang (macOS hosts) has the builtins; OSData.h still tests the macro */
- #define XNU_NO_TYPE_BUILTINS                     0
- #endif
-+
-+#if !defined(__MIG__) && !defined(MIG)
-+#if !__has_builtin(__builtin_clzg)
-+#define __builtin_clzg(x, fallback) ((x) ? __builtin_clzll((unsigned long long)(x)) : (fallback))
-+#endif
-+
-+#if !__has_builtin(__builtin_ctzg)
-+#define __builtin_ctzg(x, fallback) ((x) ? __builtin_ctzll((unsigned long long)(x)) : (fallback))
-+#endif
-+
-+#if !__has_builtin(__builtin_arm_clz64)
-+#define __builtin_arm_clz64(x) __builtin_clzll((unsigned long long)(x))
-+#endif
-+#endif
- #endif
- #endif
-diff --git a/kernel/deps/stage1.sh b/kernel/deps/stage1.sh
-index 4e8086d..1f64ed7 100755
---- a/kernel/deps/stage1.sh
-+++ b/kernel/deps/stage1.sh
-@@ -41,12 +41,35 @@ fetch() {
- 	git -C "$D/$1" -c advice.detachedHead=false checkout -q FETCH_HEAD
- }
- 
-+# mig: Apple's own does not build on glibc, and older CLT (< Xcode 15) lacks mach_msg2 KernelServer
-+migcom_is_modern() {
-+	[ -x "$1" ] && LC_ALL=C grep -Fqa "max_reply_descrs" "$1" 2>/dev/null
-+}
-+
-+ensure_mm_mig() {
-+	fetch mm_bootstrap_cmds https://github.com/markmentovai/bootstrap_cmds \
-+		f337e600741638896fb6056ce87c6479f74b89a3        # cross_platform/bootstrap_cmds-138
-+	mkdir -p "$D/host/bin"
-+	if [ ! -x "$D/host/bin/mig" ] || ! migcom_is_modern "$D/host/bin/migcom"; then
-+		log "building mig (bootstrap_cmds-138)"
-+		rm -f "$D/host/bin/mig" "$D/host/bin/migcom"
-+		git -C "$D/mm_bootstrap_cmds" clean -fdx -q
-+		(cd "$D/mm_bootstrap_cmds" && autoreconf --install && sh configure --prefix="$D/host" &&
-+			make -j"$JOBS" && make install) > "$D/mig-build.log" 2>&1 ||
-+			die "mig did not build, see $D/mig-build.log"
-+		if [ ! -x "$D/host/bin/migcom" ] && [ -x "$D/host/libexec/migcom" ]; then
-+			ln -sfn "$D/host/libexec/migcom" "$D/host/bin/migcom"
-+		fi
-+	fi
-+}
-+
- stage1_darwin() {
--	local sdk tool path name
-+	local sdk tool path name migcom_sys
- 	for tool in git curl tar xz make cc clang flex bison m4 perl xcrun; do
- 		command -v "$tool" > /dev/null || die "not installed: $tool"
- 	done
--	sdk=$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path) || die "no iPhoneOS SDK in Xcode (xcode-select -p?)"
-+	sdk=${DARWIN_SDK:-$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)}
-+	[ -n "$sdk" ] || die "no iPhoneOS SDK in Xcode (xcode-select -p?) and no DARWIN_SDK set"
- 	[ -d "$sdk/usr/include" ] || die "no iPhoneOS SDK headers in $sdk"
- 
- 	fetch AvailabilityVersions https://github.com/apple-oss-distributions/AvailabilityVersions.git \
-@@ -56,14 +79,28 @@ stage1_darwin() {
- 	fetch libpthread https://github.com/apple-oss-distributions/libpthread.git \
- 		a6c70ca0e544347a0377babf748f831577ec24f9        # libpthread-514.100.2
- 	mkdir -p "$D/host/bin"
--	for tool in mig migcom unifdef; do
--		path=$(/usr/bin/xcrun --sdk iphoneos --find "$tool") || die "Xcode does not provide $tool"
--		[ -x "$path" ] || die "Xcode tool is missing: $path"
--		ln -sfn "$path" "$D/host/bin/$tool"
-+	migcom_sys=""
-+	for candidate in \
-+		"$(/usr/bin/xcode-select -p 2>/dev/null)/Toolchains/XcodeDefault.xctoolchain/usr/libexec/migcom" \
-+		"$(/usr/bin/xcode-select -p 2>/dev/null)/usr/libexec/migcom" \
-+		"/Library/Developer/CommandLineTools/usr/libexec/migcom"; do
-+		if [ -x "$candidate" ]; then
-+			migcom_sys=$candidate
-+			break
-+		fi
- 	done
-+	if migcom_is_modern "$migcom_sys"; then
-+		ln -sfn "$migcom_sys" "$D/host/bin/migcom"
-+		ln -sfn "$(dirname "$(dirname "$migcom_sys")")/bin/mig" "$D/host/bin/mig"
-+	else
-+		ensure_mm_mig
-+	fi
-+	path=$(/usr/bin/xcrun --sdk iphoneos --find unifdef 2>/dev/null || /usr/bin/xcrun --find unifdef 2>/dev/null || command -v unifdef || true)
-+	[ -n "$path" ] && [ -x "$path" ] || die "Tool is missing: unifdef"
-+	ln -sfn "$path" "$D/host/bin/unifdef"
- 	for tool in nm otool strip lipo libtool nmedit ctf_insert codesign_allocate install_name_tool ld; do
--		path=$(/usr/bin/xcrun --sdk iphoneos --find "$tool") || die "Xcode does not provide $tool"
--		[ -x "$path" ] || die "Xcode tool is missing: $path"
-+		path=$(/usr/bin/xcrun --sdk iphoneos --find "$tool" 2>/dev/null || /usr/bin/xcrun --find "$tool" 2>/dev/null || command -v "$tool" || true)
-+		[ -n "$path" ] && [ -x "$path" ] || die "Tool is missing: $tool"
- 		name=$tool
- 		[ "$tool" != ld ] || name=ld64
- 		ln -sfn "$path" "$D/host/bin/$name"
-@@ -87,8 +124,6 @@ fetch libdispatch https://github.com/apple-oss-distributions/libdispatch.git \
- 	a641558f447659d90ad002ef0ee6f0212273fbfc        # libdispatch-1415.100.11
- fetch libpthread https://github.com/apple-oss-distributions/libpthread.git \
- 	a6c70ca0e544347a0377babf748f831577ec24f9        # libpthread-514.100.2
--fetch mm_bootstrap_cmds https://github.com/markmentovai/bootstrap_cmds \
--	f337e600741638896fb6056ce87c6479f74b89a3        # cross_platform/bootstrap_cmds-138
- fetch tcsh https://github.com/tcsh-org/tcsh.git b7db07931546178c4cb2542b5fc850c483628ed5
- fetch unifdef https://github.com/fanf2/unifdef.git 08d12cd3059fe072929ea001ad9833f5487fd355
- 
-@@ -103,12 +138,7 @@ if [ ! -d "$D/MacOSX13.3.sdk/System/Library/Frameworks/Kernel.framework/Headers/
- fi
- 
- mkdir -p "$D/host/bin"
--# mig: Apple's own does not build on glibc; this is a port that does
--if [ ! -x "$D/host/bin/migcom" ] || [ ! -x "$D/host/bin/mig" ]; then
--	log "building mig"
--	(cd "$D/mm_bootstrap_cmds" && autoreconf --install && sh configure --prefix="$D/host" &&
--		make -j"$JOBS" && make install) > "$D/mig-build.log" 2>&1 || die "mig did not build, see $D/mig-build.log"
--fi
-+ensure_mm_mig
- if [ ! -x "$D/host/bin/unifdef" ]; then
- 	log "building unifdef"
- 	# its makefile takes the version from the git history; any text will do
-diff --git a/kernel/host/xnu-clang b/kernel/host/xnu-clang
-index 50c1d07..c077711 100755
---- a/kernel/host/xnu-clang
-+++ b/kernel/host/xnu-clang
-@@ -14,6 +14,9 @@ args=()
- for a in "$@"; do
-   case "$a" in
-     -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang) ;;
-+    -ftrivial-auto-var-init=zero) ;;
-+    -mach_msg2) ;;
-+    -fsanitize-ignorelist=*|-fsanitize-blacklist=*) ;;
-     -fapple-kext-vtable-verify|-Wno-vla-cxx-extension) ;;
-     # xnu-12377 MakeInc.def: Apple clang's switch against implicit SME streaming code (no SME here)
-     -mno-implicit-sme) ;;
-diff --git a/userland/userland/src/biometric_fix.h b/userland/userland/src/biometric_fix.h
+diff --git a/tools/extract_d221_touch_fw.py b/tools/extract_d221_touch_fw.py
 new file mode 100644
-index 0000000..133e80a
+index 0000000..b47a8d6
 --- /dev/null
-+++ b/userland/userland/src/biometric_fix.h
-@@ -0,0 +1,51 @@
-+/*
-+ * Guard against BiometricKit deadlocks when biometrickitd / pearld are not present.
-+ * Without those daemons on HakiOS, -[BiometricKitXPCClient connect] blocks indefinitely inside
-+ * NSXPCConnection/libxpc while holding @synchronized(self), stalling SpringBoard's main thread
-+ * and dozens of GCD workers in both SpringBoard and backboardd.
-+ */
-+#ifndef HAKIOS_BIOMETRIC_FIX_H
-+#define HAKIOS_BIOMETRIC_FIX_H
++++ b/tools/extract_d221_touch_fw.py
+@@ -0,0 +1,197 @@
++#!/usr/bin/env python3
++"""Extract D221_Multitouch.im4p (iPhone X C1R1FC0,*) into packed /hakios/fw/d221_touch.bin."""
++import argparse
++import os
++import plistlib
++import struct
++import subprocess
++import sys
++import xml.etree.ElementTree as ET
++import zlib
 +
-+#include <objc/message.h>
-+#include <objc/runtime.h>
-+#include <stdbool.h>
-+#include <stdint.h>
-+#include <stdlib.h>
++DEFAULT_IPSW_URL = (
++    "https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/"
++    "1158E502-D76D-4226-AA06-ED5E30CD1111/"
++    "iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw"
++)
 +
-+#define BK_XPC_CLIENT_CONNECT_AT 0x1d23a0d6cUL /* -[BiometricKitXPCClient connect], unslid (24B119) */
++APPLE_TOUCH_FW_MAGIC = 0x31323244  # "D221"
++APPLE_TOUCH_FW_VERSION = 1
++OP_BINARY = 1
++OP_RMW = 2
++OP_POLL = 3
++OP_PROPERTY = 4
++PROFILES = ("C1R1FC0,1", "C1R1FC0,2", "C1R1FC0,2-W3")
 +
-+static int
-+hk_biometric_connect(__unused id self, __unused SEL _cmd)
-+{
-+	return 1;
-+}
 +
-+static void
-+biometric_fix_try(uintptr_t cache_slide, void (*tell)(const char *format, ...))
-+{
-+	static bool done = false;
-+	Class cls;
-+	Method m;
-+	IMP orig;
++def fetch_range(url: str, start: int, end: int) -> bytes:
++    return subprocess.check_output(["curl", "-sL", "-r", f"{start}-{end}", url])
 +
-+	if (done) {
-+		return;
-+	}
-+	cls = objc_getClass("BiometricKitXPCClient");
-+	if (cls == Nil) {
-+		return;
-+	}
-+	done = true;
-+	m = class_getInstanceMethod(cls, sel_registerName("connect"));
-+	orig = m ? method_getImplementation(m) : NULL;
-+	if (orig == NULL || (uintptr_t)orig != BK_XPC_CLIENT_CONNECT_AT + cache_slide) {
-+		tell("hakios: -[BiometricKitXPCClient connect]: found %#lx, expected %#lx; left alone\n",
-+		    orig ? (uintptr_t)orig - cache_slide : 0UL, BK_XPC_CLIENT_CONNECT_AT);
-+		return;
-+	}
-+	method_setImplementation(m, (IMP)hk_biometric_connect);
-+	tell("hakios: BiometricKit disabled in %s (no biometrickitd/pearld)\n", getprogname());
-+}
 +
-+#endif /* HAKIOS_BIOMETRIC_FIX_H */
-diff --git a/userland/userland/src/inject.c b/userland/userland/src/inject.c
-index 341b7d2..c8d36c6 100644
---- a/userland/userland/src/inject.c
-+++ b/userland/userland/src/inject.c
-@@ -55,6 +55,7 @@
- extern const void *_dyld_get_shared_cache_range(size_t *length);
- 
- #include "coremotion_fix.h"
-+#include "biometric_fix.h"
- #define CACHE_BASE 0x180000000UL                /* where the cache was built to be, before the slide */
- #define HAKIOS_GL "/hakios/lib/libhakios-gl.dylib"
- 
-@@ -3067,6 +3068,12 @@ warmup_off_the_main_thread(uintptr_t cache, size_t cache_length)
- 	vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
- }
- 
-+static void
-+bb_image_added(__unused const struct mach_header *header, __unused intptr_t image_slide)
-+{
-+	biometric_fix_try(slide, say);
-+}
++def download_im4p(url: str, out_path: str) -> bytes:
++    hdr = subprocess.check_output(["curl", "-sIL", url]).decode()
++    total = int(
++        [l.split(":", 1)[1].strip() for l in hdr.splitlines() if l.lower().startswith("content-length:")][-1]
++    )
++    tail = fetch_range(url, total - 65536, total - 1)
++    loc = tail.rfind(b"PK\x06\x07")
++    if loc >= 0:
++        z64off = struct.unpack_from("<Q", tail, loc + 8)[0]
++        z64 = fetch_range(url, z64off, z64off + 128)
++        cd_size, cd_off = struct.unpack_from("<QQ", z64, 40)
++    else:
++        eocd = tail.rfind(b"PK\x05\x06")
++        cd_size, cd_off = struct.unpack_from("<II", tail, eocd + 12)
++    cd = fetch_range(url, cd_off, cd_off + cd_size - 1)
++    pos = 0
++    while pos < len(cd):
++        method = struct.unpack_from("<H", cd, pos + 10)[0]
++        csz, usz = struct.unpack_from("<II", cd, pos + 20)
++        nl, el, cl = struct.unpack_from("<HHH", cd, pos + 28)
++        lhoff = struct.unpack_from("<I", cd, pos + 42)[0]
++        extra = cd[pos + 46 + nl : pos + 46 + nl + el]
++        ep = 0
++        while ep + 4 <= len(extra):
++            eid, esz = struct.unpack_from("<HH", extra, ep)
++            if eid == 0x0001:
++                vp = ep + 4
++                if usz == 0xFFFFFFFF:
++                    usz = struct.unpack_from("<Q", extra, vp)[0]
++                    vp += 8
++                if csz == 0xFFFFFFFF:
++                    csz = struct.unpack_from("<Q", extra, vp)[0]
++                    vp += 8
++                if lhoff == 0xFFFFFFFF:
++                    lhoff = struct.unpack_from("<Q", extra, vp)[0]
++            ep += 4 + esz
++        name = cd[pos + 46 : pos + 46 + nl].decode("utf-8", "replace")
++        if name == "Firmware/D221_Multitouch.im4p":
++            h = fetch_range(url, lhoff, lhoff + 30 + nl + el + csz + 128)
++            lnl, lel = struct.unpack_from("<HH", h, 26)
++            raw = h[30 + lnl + lel : 30 + lnl + lel + csz]
++            if method == 8:
++                raw = zlib.decompress(raw, -15)
++            os.makedirs(os.path.dirname(out_path), exist_ok=True)
++            with open(out_path, "wb") as f:
++                f.write(raw)
++            return raw
++        pos += 46 + nl + el + cl
++    raise RuntimeError("Firmware/D221_Multitouch.im4p not found in IPSW")
 +
- __attribute__((constructor))
- static void
- hakios_init(void)
-@@ -3108,6 +3115,11 @@ hakios_init(void)
- 		size_t size = sizeof(arguments) - 1;
- 
- 		coremotion_orientation_fix(slide, say);
-+		biometric_fix_try(slide, say);
-+		{
-+			extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_header *, intptr_t));
-+			_dyld_register_func_for_add_image(bb_image_added);
-+		}
- 
- 		/*
- 		 * Boot-arg ca_vbl=1: CoreAnimation's frame clock from the display driver's refresh
-diff --git a/userland/userland/src/inject_sb.c b/userland/userland/src/inject_sb.c
-index 92f9755..c5d8403 100644
---- a/userland/userland/src/inject_sb.c
-+++ b/userland/userland/src/inject_sb.c
-@@ -131,6 +131,7 @@ watch_main_loop(void)
- extern const void *_dyld_get_shared_cache_range(size_t *length);
- 
- #include "coremotion_fix.h"
-+#include "biometric_fix.h"
- #define CACHE_BASE 0x180000000UL                /* where the cache was built to be, before the slide */
- 
- static uintptr_t slide;
-@@ -734,6 +735,7 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
- {
- 	static bool tried;      /* (once: an address that did not match the first time will not match on a later image) */
- 
-+	biometric_fix_try(slide, say);
- 	if (tried || objc_getClass("SiriPresentationViewController") == NULL) {
- 		return;
- 	}
-@@ -1862,6 +1864,7 @@ hakios_springboard_init(void)
- 	setvbuf(stdout, NULL, _IONBF, 0);
- 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
- 	coremotion_orientation_fix(slide, say);
-+	biometric_fix_try(slide, say);
- 	activation = replace_method("SBLockdownManager", "_setupActivationState", 0x1c4bc8dfcUL, (IMP)setup_activation_state,
- 	    NULL);
- 	_dyld_register_func_for_add_image(image_added);         /* Siri's orb, whose framework comes late */
++
++def unmunge_plist(raw: bytes) -> dict:
++    idx = raw.find(b"<dict>")
++    if idx < 0:
++        raise ValueError("Missing <dict> in IM4P payload")
++    root = ET.fromstring(raw[idx:].rstrip(b"\x00").decode("ascii"))
++    idmap = {}
++
++    def walk(el):
++        if "ID" in el.attrib:
++            idmap[el.attrib["ID"]] = el
++        if "IDREF" in el.attrib:
++            return idmap[el.attrib["IDREF"]]
++        el2 = ET.Element(el.tag)
++        el2.text = el.text
++        el2.attrib = el.attrib
++        for c in el:
++            el2.append(walk(c))
++        return el2
++
++    pl = ET.Element("plist")
++    pl.append(walk(root))
++    return plistlib.loads(ET.tostring(pl))
++
++
++def pack_firmware(plist_dict: dict) -> bytes:
++    blobs = bytearray()
++    blob_index = {}
++
++    def add_blob(data: bytes) -> tuple[int, int]:
++        if data in blob_index:
++            return blob_index[data], len(data)
++        while len(blobs) % 4 != 0:
++            blobs.append(0)
++        off = len(blobs)
++        blobs.extend(data)
++        blob_index[data] = off
++        return off, len(data)
++
++    profiles_bin = bytearray()
++    ops_bin = bytearray()
++    total_ops = 0
++
++    for pname in PROFILES:
++        items = plist_dict[pname]
++        first_op = total_ops
++        nops = 0
++        for it in items:
++            t = it["Type"]
++            if t == "Binary":
++                off, length = add_blob(it["Payload"])
++                ops_bin.extend(
++                    struct.pack("<BBHIIII", OP_BINARY, 0, 0, it["Address"], off, length, 0)
++                )
++                nops += 1
++            elif t == "ReadModifyWrite":
++                flags = 1 if it.get("SkipCheck") else 0
++                ops_bin.extend(
++                    struct.pack(
++                        "<BBHIIII", OP_RMW, flags, 0, it["Address"], it["Mask"], it["Value"], 0
++                    )
++                )
++                nops += 1
++            elif t == "Poll":
++                ops_bin.extend(
++                    struct.pack(
++                        "<BBHIIII",
++                        OP_POLL,
++                        0,
++                        0,
++                        it["Address"],
++                        it["Mask"],
++                        it["Value"],
++                        it.get("TimeoutMs", 1000),
++                    )
++                )
++                nops += 1
++            elif t == "Property":
++                prop_bytes = it["Property"].encode("ascii") + b"\x00"
++                poff, _ = add_blob(prop_bytes)
++                ops_bin.extend(
++                    struct.pack("<BBHIIII", OP_PROPERTY, 0, 0, it["Address"], it["MaxSize"], poff, 0)
++                )
++                nops += 1
++        total_ops += nops
++        profiles_bin.extend(struct.pack("<24sII", pname.encode("ascii"), first_op, nops))
++
++    hdr_size = 16
++    blob_off = hdr_size + len(profiles_bin) + len(ops_bin)
++    hdr = struct.pack("<IIII", APPLE_TOUCH_FW_MAGIC, APPLE_TOUCH_FW_VERSION, len(PROFILES), blob_off)
++    return hdr + profiles_bin + ops_bin + blobs
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--im4p", default="ios27/D221_Multitouch.im4p")
++    ap.add_argument("--out", default="ios27/flashboot-tree/hakios/fw/d221_touch.bin")
++    ap.add_argument("--url", default=DEFAULT_IPSW_URL)
++    args = ap.parse_args()
++
++    if os.path.exists(args.im4p):
++        with open(args.im4p, "rb") as f:
++            raw = f.read()
++    else:
++        raw = download_im4p(args.url, args.im4p)
++
++    plist_dict = unmunge_plist(raw)
++    packed = pack_firmware(plist_dict)
++    os.makedirs(os.path.dirname(args.out), exist_ok=True)
++    with open(args.out, "wb") as f:
++        f.write(packed)
++    print(f"Wrote {args.out}: {len(packed)} bytes ({len(PROFILES)} profiles)")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
