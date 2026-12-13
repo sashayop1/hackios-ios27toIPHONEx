@@ -1,32 +1,44 @@
 # HakiOS — Darwin 27 (iOS 27) on iPhone X (D221AP / Apple A11 Bionic T8015)
 
-Booting HakiOS XNU (`xnu-12377-hakios`) and real Darwin 27.2 (`24B119`) userspace through `SpringBoard` (Lock Screen & Home Screen) on a real **iPhone X (`D221AP`, `T8015`)** via DFU + checkm8/palera1n + PongoOS + custom USB block device (`/dev/ublk0`).
+🌐 **English** | [Русский](README.ru.md)
+
+Booting HakiOS XNU (`xnu-12377-hakios`) and real Darwin 27.2 (`24B119`) userspace through `SpringBoard` (Lock Screen & Home Screen) on a physical **iPhone X (`D221AP`, `T8015`)** via DFU + checkm8/palera1n + PongoOS + custom USB block device (`/dev/ublk0`).
 
 ## What Works
 - **Stage 1 (`apple-d221`)**: Live A11 DeviceTree + PongoOS `hakios_helper.bin` (`test_mod.c`) + framebuffer console + `INIT SUMMARY`.
 - **Stage 2 (`/dev/ublk0`)**: Synopsys DWC2 Slave/PIO USB Gadget (`0x1209:0x7580`) in [`patches/ublk.c`](patches/ublk.c) streaming `ios27/system27-prune.apfs` (4.30 GB) from `auto_boot.py` without touching internal NAND.
+- **Physical Touchscreen (`apple_touch.c`)**:
+  - Full power, clock, and reset bringup (`display-pmu` `0x2a` on `i2c3`, 24 MHz `PMGR_TOUCH_CTL`, `GPIO[33]` reset, `SPI1` Mode 0 MSB-first).
+  - HBPP firmware upload (`C1R1FC0,2`) + HIDSPI `grape` wake sequence (`0x9d` / `0xbf` / `0xaf = 0x00`) compatible with both OEM `BCM15951` and aftermarket iPhone X screens.
+  - Interrupt-gated (`aop-gpio[21]`) 2 MHz HIDSPI polling, dynamic `0xd9` sensor geometry (`6458 x 13977`), and live `0x43`/`0x44`/`0x45` multi-finger tracking streaming directly into `/dev/hakios-touch` (`hakios_touch_post()`).
+- **A11 CPU Performance**: All 6 cores (`4E + 2P`) enabled with APSC DVFS P-state boost (`a11_ecpu_ps=6`, `a11_pcpu_ps=7`).
 - **Darwin 27 Userspace**:
   - `arm64e` `LDAPR*` instruction emulation on A11 (`osfmk/arm64/a64emu.c`).
   - Multi-entry `exec_swap` + restore-less boot task stubs (`fsck`, `seputil`, `init_data_protection`, `mount`, `tzinit`).
   - `var.skel` + `persona.kb` initialization in `init.c` (`usermanagerd` / `launchd`).
   - Live USB console log (`0xC0/0x57` -> `ios27/ublk_console.log`), DT probe (`0xC0/0x5C` -> `ios27/dt_probe.txt`), and USB touch/button injection (`0x40/0x58..0x5B` -> `/dev/hakios-touch`).
-  - Hardware physical buttons driver on `/arm-io/aop-gpio` (`Power`, `Vol+`, `Vol-`) via `/buttons` DT pins.
   - `MiniIOMobileFramebuffer` (`depth=30`, `backlight=0`, `gpu=0`) reaching iOS 27 Lock Screen & Home Screen.
+
+## Work in Progress
+- Physical side/volume buttons on `D221AP` (`/buttons` PMU/GPIO mapping).
+- Hardware GPU acceleration (Apple A11 `AGX G10P`; currently software rendering on CPU).
+- Wi-Fi, audio, and battery/backlight polish.
 
 ## Contents
 - `auto_boot.py` — PongoOS loader, USB UBLK server, live log drain, and USB touch/button injector (`ios27/touch_cmd.txt`).
 - `test_mod.c` / `hakios_helper.bin` — PongoOS helper module for kernel loading and DT setup.
 - `patches/` — Git diffs against `xnu-12377-hakios` (`xnu-12377-hakios.patch`), `repo` (`repo.patch`), `ublk.c`, and `apple-d221/` board DTS.
-- `ios27/flashboot-tree/`, `ios27/flashboot.apfs`, `ios27/mach.development.bcm2837`, `ios27/hakios_helper.bin`, `ios27/dt_probe.txt`.
+- `ios27/` — `flashboot-tree/`, `flashboot.apfs`, `mach.development.bcm2837`, `hakios_helper.bin`, `dt_probe.txt`. *(Proprietary Apple firmware blobs are excluded via `.gitignore`.)*
 
 ## Usage
 1. Place the pruned Darwin 27 rootfs image at `ios27/system27-prune.apfs` (not included due to 4.3 GB size).
-2. Put iPhone X (`D221AP`) into DFU mode.
-3. Run:
+2. Extract the D221 multitouch firmware table (if needed) to `ios27/flashboot-tree/hakios/fw/d221_touch.bin` using `repo/tools/extract_d221_touch_fw.py`.
+3. Put iPhone X (`D221AP`) into DFU mode.
+4. Run:
    ```bash
    python3 auto_boot.py
    ```
-4. To inject USB touch/buttons while running, write commands to `ios27/touch_cmd.txt`:
+5. Optional USB touch/button injection while running — write commands to `ios27/touch_cmd.txt`:
    - `swipe 32768 63000 32768 15000 500`
    - `tap 32768 32768`
    - `volup` / `voldown` / `lock`
