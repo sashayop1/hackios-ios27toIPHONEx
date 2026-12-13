@@ -12,10 +12,10 @@ index 739089d..1652205 100644
  bsd/dev/board/rtc.c	standard
 diff --git a/bsd/dev/board/apple_touch.c b/bsd/dev/board/apple_touch.c
 new file mode 100644
-index 0000000..3043dda
+index 0000000..0e46c50
 --- /dev/null
 +++ b/bsd/dev/board/apple_touch.c
-@@ -0,0 +1,1419 @@
+@@ -0,0 +1,1427 @@
 +/*
 + * Apple iPhone X (D221AP / T8015) SPI multitouch controller driver.
 + *
@@ -1317,9 +1317,17 @@ index 0000000..3043dda
 +	hidspi_send_set_feature(htx, hrx, 0, 0xaf, enaf, sizeof(enaf));
 +
 +	say("apple_touch: touchscreen active! streaming HIDSPI -> /dev/hakios-touch\n");
++	spi1_init(12u); /* 2 MHz HIDSPI (~2 ms per 516B frame) */
 +	memset(htx, 0, sizeof(htx));
 +	htx[4] = 0x80;
 +	for (;;) {
++		uint32_t cur_int = gpio_read(g_at.aop_gpio, g_at.pin_int);
++		bool int_low = ((cur_int & 1u) == 0u);
++		bool active = apple_touch_any_active();
++		if (!int_low && !active) {
++			sleep_ms(4);
++			continue;
++		}
 +		if (hidspi_xfer(htx, hrx) == 0) {
 +			int sync_off = -1;
 +			for (int o = 0; o <= 32; o++) {
@@ -1345,13 +1353,13 @@ index 0000000..3043dda
 +				}
 +			}
 +		}
-+		uint32_t cur_int = gpio_read(g_at.aop_gpio, g_at.pin_int);
++		cur_int = gpio_read(g_at.aop_gpio, g_at.pin_int);
 +		if ((cur_int & 1u) == 0u) {
 +			sleep_ms(1);
 +		} else if (apple_touch_any_active()) {
 +			sleep_ms(4);
 +		} else {
-+			sleep_ms(8);
++			sleep_ms(4);
 +		}
 +	}
 +}
