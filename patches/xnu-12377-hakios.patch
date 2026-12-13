@@ -12,10 +12,10 @@ index 739089d..1652205 100644
  bsd/dev/board/rtc.c	standard
 diff --git a/bsd/dev/board/apple_touch.c b/bsd/dev/board/apple_touch.c
 new file mode 100644
-index 0000000..e0cc2ce
+index 0000000..3043dda
 --- /dev/null
 +++ b/bsd/dev/board/apple_touch.c
-@@ -0,0 +1,1264 @@
+@@ -0,0 +1,1419 @@
 +/*
 + * Apple iPhone X (D221AP / T8015) SPI multitouch controller driver.
 + *
@@ -103,6 +103,9 @@ index 0000000..e0cc2ce
 +	uint32_t       pin_int;
 +	uint32_t       hbpp_ver;
 +	uint32_t       clkdiv;
++	uint32_t       sensor_w;
++	uint32_t       sensor_h;
++	int            flip_y;
 +	int            mode;
 +	int            steps;
 +};
@@ -316,6 +319,14 @@ index 0000000..e0cc2ce
 +	if (hbpp_spi_xfer(tx, rx2, sizeof(rx2)) != 0) {
 +		return -1;
 +	}
++	static int s_rd_logs = 0;
++	if (s_rd_logs < 6) {
++		s_rd_logs++;
++		say("apple_touch: hbpp_rd(0x%08x) rx1=%02x%02x%02x%02x%02x%02x%02x%02x rx2=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
++		    addr, rx1[0], rx1[1], rx1[2], rx1[3], rx1[4], rx1[5], rx1[6], rx1[7],
++		    rx2[0], rx2[1], rx2[2], rx2[3], rx2[4], rx2[5], rx2[6], rx2[7],
++		    rx2[8], rx2[9], rx2[10], rx2[11], rx2[12], rx2[13], rx2[14], rx2[15]);
++	}
 +	for (size_t off = 0; off + 8u <= sizeof(rx2); off += 2) {
 +		if (rx2[off] == 0x4c && rx2[off + 1] == 0x39) {
 +			uint16_t got = (uint16_t)(((uint16_t)rx2[off + 6] << 8) | rx2[off + 7]);
@@ -404,7 +415,7 @@ index 0000000..e0cc2ce
 +		if (hbpp_spi_xfer(nop, ack, sizeof(ack)) != 0) {
 +			return -1;
 +		}
-+		if (!logged && (addr == 0x00160000u || addr == 0x00140000u || addr == 0x00100000u)) {
++		if (!logged && (addr == 0x0016f800u || addr == 0x00160000u || addr == 0x00140000u || addr == 0x00100000u)) {
 +			say("apple_touch: hbpp_wr @0x%08x (%uB) ack=%02x %02x %02x %02x %02x %02x %02x %02x\n",
 +			    addr, len, ack[0], ack[1], ack[2], ack[3], ack[4], ack[5], ack[6], ack[7]);
 +			logged = true;
@@ -801,6 +812,12 @@ index 0000000..e0cc2ce
 +	(void)i2c3_read_reg(i2c3, DPMU_I2C_ADDR, 0x22u, &v22);
 +	say("apple_touch: display-pmu(0x2a) after:  reg05=0x%02x reg22=0x%02x (wrc=%d rrc=%d)\n",
 +	    v1, v22, rc, rc2);
++	uint8_t dregs[40];
++	memset(dregs, 0xff, sizeof(dregs));
++	for (uint8_t r = 0; r < sizeof(dregs); r++) {
++		(void)i2c3_read_reg(i2c3, DPMU_I2C_ADDR, r, &dregs[r]);
++	}
++	log_hex("display-pmu regs 00..27", dregs, sizeof(dregs), sizeof(dregs));
 +}
 +
 +static bool
@@ -818,9 +835,9 @@ index 0000000..e0cc2ce
 +	sleep_ms(50);
 +	dump_hw_snapshot("in-reset");
 +
-+	/* Release reset and watch aop-gpio touch INT line up to 150 ms */
++	/* Release reset and watch aop-gpio touch INT line up to 10 ms */
 +	gpio_set_data(g_at.gpio, g_at.pin_reset, true);
-+	for (int ms = 0; ms < 150; ms++) {
++	for (int ms = 0; ms < 10; ms++) {
 +		uint32_t v = gpio_read(g_at.aop_gpio, g_at.pin_int);
 +		if ((v & 1u) == 0u) {
 +			int_seen_low = ms;
@@ -1059,32 +1076,6 @@ index 0000000..e0cc2ce
 +}
 +
 +static void
-+hidspi_send_get_feature(uint8_t *tx, uint8_t *rx, uint8_t iface, uint8_t report_id,
-+    uint16_t max_len)
-+{
-+	uint16_t total = 10u; /* 8B HSParserHID hdr + 2B inner CRC16 */
-+	uint8_t seq = ++g_hidspi_seq;
-+	memset(tx, 0, HIDSPI_FRAME_LEN);
-+	tx[4] = 0x40;
-+	tx[5] = iface;
-+	tx[10] = (uint8_t)(total & 0xffu);
-+	tx[11] = (uint8_t)(total >> 8);
-+	tx[12] = 0x32; /* HSParserHID GetFeature */
-+	tx[13] = report_id;
-+	tx[14] = 0x00;
-+	tx[15] = seq;  /* HSParserHID::setFrameNumber */
-+	tx[16] = (uint8_t)(max_len & 0xffu); /* requested buffer length */
-+	tx[17] = (uint8_t)(max_len >> 8);
-+	uint16_t icrc = hidspi_crc16(tx + 12, 8u);
-+	tx[20] = (uint8_t)(icrc & 0xffu);
-+	tx[21] = (uint8_t)(icrc >> 8);
-+	if (hidspi_xfer(tx, rx) == 0 && rx[4] != 0x80 && rx[4] != 0x00) {
-+		log_hex("hidspi getfeat rx", rx, HIDSPI_FRAME_LEN, 64);
-+	}
-+	(void)hidspi_wait_rsp(tx, rx, "hidspi getfeat rsp", 96);
-+}
-+
-+static void
 +hidspi_send_dev_get_desc(uint8_t *tx, uint8_t *rx, uint8_t subtype, uint8_t target_iface,
 +    uint16_t max_len)
 +{
@@ -1109,99 +1100,259 @@ index 0000000..e0cc2ce
 +	(void)hidspi_wait_rsp(tx, rx, "hidspi devdesc rsp", 96);
 +}
 +
++#define AT_MAX_SLOTS            16u
++#define AT_DEFAULT_SENSOR_W     6458u
++#define AT_DEFAULT_SENSOR_H     13977u
++
++struct at_contact {
++	bool     active;
++	uint8_t  raw_id;
++	uint32_t x;
++	uint32_t y;
++};
++
++static struct at_contact g_contacts[AT_MAX_SLOTS];
++static uint32_t g_touch_ev_logs = 0;
++
 +static void
-+hidspi_send_dev_msg(uint8_t *tx, uint8_t *rx, uint8_t msg, uint8_t submsg)
++apple_touch_parse_boot_d9(const uint8_t *buf, size_t len)
 +{
-+	uint16_t total = 6u; /* 4B HSParserDeviceOutput hdr + 2B inner CRC16 */
-+	memset(tx, 0, HIDSPI_FRAME_LEN);
-+	tx[4] = 0x10; /* Output */
-+	tx[5] = 0xd0; /* Device Interface Id */
-+	tx[10] = (uint8_t)(total & 0xffu);
-+	tx[11] = (uint8_t)(total >> 8);
-+	tx[12] = 0xa0; /* HSParserDeviceOutput */
-+	tx[13] = msg;  /* 0x20 = Resume, 0x10 = Suspend */
-+	tx[14] = submsg;
-+	tx[15] = 0x00;
-+	uint16_t icrc = hidspi_crc16(tx + 12, 4u);
-+	tx[16] = (uint8_t)(icrc & 0xffu);
-+	tx[17] = (uint8_t)(icrc >> 8);
-+	if (hidspi_xfer(tx, rx) == 0 && rx[4] != 0x80 && rx[4] != 0x00) {
-+		log_hex("hidspi devmsg rx", rx, HIDSPI_FRAME_LEN, 48);
++	/* Scan 0xdb boot report for 0xd9 sub-report: d9 <w_u32_le> <h_u32_le> ... */
++	for (size_t i = 0; i + 12u < len; i++) {
++		if (buf[i] == 0x32 && buf[i + 1] == 0xdb) {
++			size_t end = i + 128u;
++			if (end > len) {
++				end = len;
++			}
++			for (size_t j = i + 8u; j + 9u <= end; j++) {
++				if (buf[j] == 0xd9 &&
++				    buf[j + 3] == 0x00 && buf[j + 4] == 0x00 &&
++				    buf[j + 7] == 0x00 && buf[j + 8] == 0x00) {
++					uint32_t w = (uint32_t)buf[j + 1] | ((uint32_t)buf[j + 2] << 8);
++					uint32_t h = (uint32_t)buf[j + 5] | ((uint32_t)buf[j + 6] << 8);
++					if (w >= 2000u && w <= 20000u && h >= 2000u && h <= 30000u) {
++						g_at.sensor_w = w;
++						g_at.sensor_h = h;
++						say("apple_touch: sensor dimensions %u x %u (flip_y=%d)\n",
++						    g_at.sensor_w, g_at.sensor_h, g_at.flip_y);
++						return;
++					}
++				}
++			}
++			break;
++		}
 +	}
-+	(void)hidspi_wait_rsp(tx, rx, "hidspi devmsg rsp", 48);
++	say("apple_touch: using default sensor dimensions %u x %u (flip_y=%d)\n",
++	    g_at.sensor_w, g_at.sensor_h, g_at.flip_y);
++}
++
++static bool
++apple_touch_any_active(void)
++{
++	for (uint32_t s = 0; s < AT_MAX_SLOTS; s++) {
++		if (g_contacts[s].active) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++apple_touch_release_all(void)
++{
++	for (uint32_t s = 0; s < AT_MAX_SLOTS; s++) {
++		if (g_contacts[s].active) {
++			g_contacts[s].active = false;
++			hakios_touch_post(HAKIOS_TOUCH_UP, s, g_contacts[s].x, g_contacts[s].y);
++			if (g_touch_ev_logs < 24u) {
++				g_touch_ev_logs++;
++				say("apple_touch: UP(idle) slot=%u (%u,%u)\n", s, g_contacts[s].x, g_contacts[s].y);
++			}
++		}
++	}
++}
++
++static bool
++apple_touch_handle_frame(const uint8_t *frame, size_t max_len)
++{
++	if (max_len < 44u) {
++		return false;
++	}
++	if (frame[4] != 0x20u || frame[5] != 0x00u || frame[12] != 0x10u) {
++		return false;
++	}
++	uint8_t rep = frame[13];
++	if (rep != 0x43u && rep != 0x44u && rep != 0x45u) {
++		return false;
++	}
++	uint32_t plen = (uint32_t)frame[18] | ((uint32_t)frame[19] << 8);
++	if (plen < 24u || 20u + plen > max_len) {
++		return false;
++	}
++	const uint8_t *p = frame + 20u;
++	uint32_t hdr_len = (p[2] >= 24u && p[2] <= plen) ? p[2] : 24u;
++	uint32_t nfingers = p[16];
++	uint32_t fsz = (p[17] >= 24u && p[17] <= 64u) ? p[17] : 30u;
++	if (nfingers > AT_MAX_SLOTS) {
++		nfingers = AT_MAX_SLOTS;
++	}
++
++	uint32_t seen_mask = 0;
++	for (uint32_t i = 0; i < nfingers; i++) {
++		if (hdr_len + (i + 1u) * fsz > plen) {
++			break;
++		}
++		const uint8_t *f = p + hdr_len + i * fsz;
++		uint8_t raw_id = f[0];
++		uint8_t state = f[1];
++		int32_t ax = (int16_t)((uint16_t)f[4] | ((uint16_t)f[5] << 8));
++		int32_t ay = (int16_t)((uint16_t)f[6] | ((uint16_t)f[7] << 8));
++		if (ax < 0) {
++			ax = 0;
++		} else if ((uint32_t)ax > g_at.sensor_w) {
++			ax = (int32_t)g_at.sensor_w;
++		}
++		if (ay < 0) {
++			ay = 0;
++		} else if ((uint32_t)ay > g_at.sensor_h) {
++			ay = (int32_t)g_at.sensor_h;
++		}
++		uint32_t nx = (uint32_t)(((uint64_t)(uint32_t)ax * 65535u) / g_at.sensor_w);
++		uint32_t ay_adj = g_at.flip_y ? (g_at.sensor_h - (uint32_t)ay) : (uint32_t)ay;
++		uint32_t ny = (uint32_t)(((uint64_t)ay_adj * 65535u) / g_at.sensor_h);
++		bool down = (state == 3u || state == 4u);
++
++		int slot = -1;
++		for (uint32_t s = 0; s < AT_MAX_SLOTS; s++) {
++			if (g_contacts[s].active && g_contacts[s].raw_id == raw_id) {
++				slot = (int)s;
++				break;
++			}
++		}
++		if (slot < 0 && down) {
++			for (uint32_t s = 0; s < AT_MAX_SLOTS; s++) {
++				if (!g_contacts[s].active) {
++					slot = (int)s;
++					break;
++				}
++			}
++		}
++		if (slot < 0) {
++			continue;
++		}
++		if (down) {
++			seen_mask |= (1u << (uint32_t)slot);
++			if (!g_contacts[slot].active) {
++				g_contacts[slot].active = true;
++				g_contacts[slot].raw_id = raw_id;
++				g_contacts[slot].x = nx;
++				g_contacts[slot].y = ny;
++				hakios_touch_post(HAKIOS_TOUCH_DOWN, (uint32_t)slot, nx, ny);
++				if (g_touch_ev_logs < 24u) {
++					g_touch_ev_logs++;
++					say("apple_touch: DOWN slot=%d id=%u raw=(%d,%d) -> (%u,%u)\n",
++					    slot, raw_id, ax, ay, nx, ny);
++				}
++			} else {
++				g_contacts[slot].x = nx;
++				g_contacts[slot].y = ny;
++				hakios_touch_post(HAKIOS_TOUCH_MOVE, (uint32_t)slot, nx, ny);
++			}
++		} else if (g_contacts[slot].active) {
++			g_contacts[slot].active = false;
++			hakios_touch_post(HAKIOS_TOUCH_UP, (uint32_t)slot, g_contacts[slot].x, g_contacts[slot].y);
++			if (g_touch_ev_logs < 24u) {
++				g_touch_ev_logs++;
++				say("apple_touch: UP slot=%d id=%u st=%u (%u,%u)\n",
++				    slot, raw_id, state, g_contacts[slot].x, g_contacts[slot].y);
++			}
++		}
++	}
++
++	for (uint32_t s = 0; s < AT_MAX_SLOTS; s++) {
++		if (g_contacts[s].active && (seen_mask & (1u << s)) == 0u) {
++			g_contacts[s].active = false;
++			hakios_touch_post(HAKIOS_TOUCH_UP, s, g_contacts[s].x, g_contacts[s].y);
++			if (g_touch_ev_logs < 24u) {
++				g_touch_ev_logs++;
++				say("apple_touch: UP(gone) slot=%u (%u,%u)\n", s, g_contacts[s].x, g_contacts[s].y);
++			}
++		}
++	}
++	return true;
 +}
 +
 +static void
 +hidspi_probe_frames(void)
 +{
 +	static uint8_t htx[HIDSPI_FRAME_LEN], hrx[HIDSPI_FRAME_LEN];
-+	int frames = 0;
++	uint32_t idle_streak = 0;
 +
 +	g_hidspi_seq = 0;
++	memset(g_contacts, 0, sizeof(g_contacts));
 +	sleep_ms(200);
 +	say("apple_touch: hidspi start aop[%u]=0x%08x\n",
 +	    g_at.pin_int, gpio_read(g_at.aop_gpio, g_at.pin_int));
 +
-+	/* Drain initial boot packet with IDLE (0x80) */
++	/* Drain initial boot packet with IDLE (0x80) and extract 0xd9 sensor dimensions */
 +	memset(htx, 0, sizeof(htx));
 +	htx[4] = 0x80;
 +	if (hidspi_xfer(htx, hrx) == 0) {
-+		log_hex("hidspi boot rx", hrx, HIDSPI_FRAME_LEN, 64);
++		log_hex("hidspi boot rx", hrx, HIDSPI_FRAME_LEN, 96);
++		apple_touch_parse_boot_d9(hrx, HIDSPI_FRAME_LEN);
 +	}
 +	sleep_ms(20);
 +
-+	/* 0. HSMDevice (iface 0xd0) descriptor & resume handshake */
++	/* 0. HSMDevice (iface 0xd0) descriptor queries (do NOT send 0x20, which is SUSPEND!) */
 +	hidspi_send_dev_get_desc(htx, hrx, 1, 0xd0, 256); /* DeviceDescriptor */
 +	hidspi_send_dev_get_desc(htx, hrx, 2, 0, 256);    /* Interface 0 (grape) */
-+	hidspi_send_dev_get_desc(htx, hrx, 2, 1, 256);    /* Interface 1 (luna) */
 +	hidspi_send_dev_get_desc(htx, hrx, 0x10, 0, 256); /* ReportDescriptor 0 (grape) */
-+	hidspi_send_dev_msg(htx, hrx, 0x20, 0x00);        /* Resume */
 +
-+	/* 1. Verify GetFeature on luna (iface 1) and grape (iface 0) */
-+	hidspi_send_get_feature(htx, hrx, 1, 0xac, 64);
-+	hidspi_send_get_feature(htx, hrx, 0, 0xd1, 64);
-+	hidspi_send_get_feature(htx, hrx, 0, 0xd3, 64);
++	/* 1. Real Apple grape wake / active scanning sequence (Corellium hx-touchd) */
++	static const uint8_t en9d[9] = { 0x9d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
++	static const uint8_t enbf[5] = { 0xbf, 0x9d, 0x81, 0x09, 0x00 };
++	static const uint8_t enaf[2] = { 0xaf, 0x00 }; /* Power State = Active */
++	hidspi_send_set_feature(htx, hrx, 0, 0x9d, en9d, sizeof(en9d));
++	hidspi_send_set_feature(htx, hrx, 0, 0xbf, enbf, sizeof(enbf));
++	hidspi_send_set_feature(htx, hrx, 0, 0xaf, enaf, sizeof(enaf));
 +
-+	/* 2. Enable multitouch reporting & active scanning on grape (iface 0) and luna (iface 1) */
-+	static const uint8_t en00[8]   = { 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-+	static const uint8_t en02_3[3] = { 0x02, 0x01, 0x00 };
-+	static const uint8_t en02_2[2] = { 0x02, 0x01 };
-+	static const uint8_t en05[2]   = { 0x05, 0x01 };
-+	static const uint8_t en4f[2]   = { 0x4f, 0x01 };
-+	hidspi_send_set_feature(htx, hrx, 0, 0x00, en00, sizeof(en00));
-+	hidspi_send_set_feature(htx, hrx, 0, 0x02, en02_3, sizeof(en02_3));
-+	hidspi_send_set_feature(htx, hrx, 0, 0x02, en02_2, sizeof(en02_2));
-+	hidspi_send_set_feature(htx, hrx, 0, 0x05, en05, sizeof(en05));
-+	hidspi_send_set_feature(htx, hrx, 0, 0x4f, en4f, sizeof(en4f));
-+	hidspi_send_set_feature(htx, hrx, 1, 0x05, en05, sizeof(en05));
-+
-+	/* Continuously poll with 0x80 IDLE frames forever (62 Hz) */
-+	uint32_t last_int = gpio_read(g_at.aop_gpio, g_at.pin_int);
-+	say("apple_touch: entering continuous hidspi poll loop (aop[%u]=0x%08x)\n",
-+	    g_at.pin_int, last_int);
++	say("apple_touch: touchscreen active! streaming HIDSPI -> /dev/hakios-touch\n");
 +	memset(htx, 0, sizeof(htx));
 +	htx[4] = 0x80;
 +	for (;;) {
-+		uint32_t cur_int = gpio_read(g_at.aop_gpio, g_at.pin_int);
-+		if (cur_int != last_int) {
-+			say("apple_touch: aop[%u] INT changed 0x%08x -> 0x%08x\n",
-+			    g_at.pin_int, last_int, cur_int);
-+			last_int = cur_int;
-+		}
 +		if (hidspi_xfer(htx, hrx) == 0) {
-+			if (hrx[0] == 0xef && hrx[1] == 0xbe && hrx[2] == 0xad && hrx[3] == 0xde &&
-+			    hrx[4] != 0x80 && hrx[4] != 0x00) {
-+				if (frames < 32) {
-+					log_hex("hidspi data", hrx, HIDSPI_FRAME_LEN, 128);
-+				} else if ((frames % 100) == 0) {
-+					say("apple_touch: hidspi frames=%d type=0x%02x iface=%u rep=0x%02x len=%u\n",
-+					    frames, hrx[4], hrx[5], hrx[13],
-+					    (unsigned)(hrx[18] | ((unsigned)hrx[19] << 8)));
++			int sync_off = -1;
++			for (int o = 0; o <= 32; o++) {
++				if (hrx[o] == 0xef &&
++				    (hrx[o + 1] == 0xbe || hrx[o + 1] == 0xbf) &&
++				    hrx[o + 2] == 0xad && hrx[o + 3] == 0xde) {
++					sync_off = o;
++					break;
 +				}
-+				frames++;
++			}
++			bool handled = false;
++			if (sync_off >= 0 && hrx[sync_off + 4] == 0x20u) {
++				handled = apple_touch_handle_frame(hrx + sync_off,
++				    HIDSPI_FRAME_LEN - (size_t)sync_off);
++			}
++			if (handled) {
++				idle_streak = 0;
++			} else if (apple_touch_any_active()) {
++				idle_streak++;
++				if (idle_streak >= 6u) {
++					apple_touch_release_all();
++					idle_streak = 0;
++				}
 +			}
 +		}
-+		sleep_ms(16);
++		uint32_t cur_int = gpio_read(g_at.aop_gpio, g_at.pin_int);
++		if ((cur_int & 1u) == 0u) {
++			sleep_ms(1);
++		} else if (apple_touch_any_active()) {
++			sleep_ms(4);
++		} else {
++			sleep_ms(8);
++		}
 +	}
 +}
 +
@@ -1268,8 +1419,12 @@ index 0000000..e0cc2ce
 +	g_at.pin_reset = GPIO_PIN_RESET_DEFAULT;
 +	g_at.pin_cs = GPIO_PIN_CS_DEFAULT;
 +	g_at.pin_int = AOP_PIN_INT_DEFAULT;
++	g_at.sensor_w = AT_DEFAULT_SENSOR_W;
++	g_at.sensor_h = AT_DEFAULT_SENSOR_H;
++	g_at.flip_y = 1;
 +	PE_parse_boot_argn("apple_touch", &g_at.mode, sizeof(g_at.mode));
 +	PE_parse_boot_argn("apple_touch_steps", &g_at.steps, sizeof(g_at.steps));
++	PE_parse_boot_argn("apple_touch_flipy", &g_at.flip_y, sizeof(g_at.flip_y));
 +	if (g_at.mode == 0 || g_at.steps == 0) {
 +		say("apple_touch: disabled by boot-arg (mode=%d steps=%d)\n", g_at.mode, g_at.steps);
 +		return;
