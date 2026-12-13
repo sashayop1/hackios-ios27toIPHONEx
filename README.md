@@ -47,6 +47,6 @@ Booting HakiOS XNU (`xnu-12377-hakios`) and real Darwin 27.2 (`24B119`) userspac
    - `tap 32768 32768`
    - `volup` / `voldown` / `lock`
 
-## Developers
-- **[@sashayop1](https://github.com/sashayop1) / [@kentexno](https://github.com/kentexno)** — Hardware testing, project lead & maintainer
-- **Antigravity (Google DeepMind / Gemini)** — AI Co-Developer (XNU kernel porting, `apple_touch.c` / `apple_smc.c` drivers, reverse engineering & automation)
+## Authors & Developers
+- **[@sashayop1](https://github.com/sashayop1) / [@kentexno](https://github.com/kentexno)** — Author, hardware testing & maintainer
+- **Antigravity (Google DeepMind / Gemini)** — Author / AI Co-Developer (XNU kernel porting, `apple_touch.c` / `apple_smc.c` drivers, reverse engineering & automation)

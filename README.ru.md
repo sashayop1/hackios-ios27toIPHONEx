@@ -47,6 +47,6 @@
    - `tap 32768 32768`
    - `volup` / `voldown` / `lock`
 
-## Разработчики
-- **[@sashayop1](https://github.com/sashayop1) / [@kentexno](https://github.com/kentexno)** — тестирование на железе, автор и мейнтейнер проекта
-- **Antigravity (Google DeepMind / Gemini)** — AI-соразработчик (портирование ядра XNU, драйверы `apple_touch.c` / `apple_smc.c`, реверс-инжиниринг и автоматизация)
+## Авторы и разработчики
+- **[@sashayop1](https://github.com/sashayop1) / [@kentexno](https://github.com/kentexno)** — автор, тестирование на железе и мейнтейнер
+- **Antigravity (Google DeepMind / Gemini)** — автор / AI-разработчик (портирование ядра XNU, драйверы `apple_touch.c` / `apple_smc.c`, реверс-инжиниринг и автоматизация)
