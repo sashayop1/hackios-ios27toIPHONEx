@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import ctypes, os, struct, time, sys, subprocess
 
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
 for cand in ("/opt/homebrew/lib/libusb-1.0.dylib", "/usr/local/lib/libusb-1.0.dylib"):
     if os.path.isfile(cand):
         lib = ctypes.CDLL(cand)
