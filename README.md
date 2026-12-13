@@ -11,7 +11,10 @@ Booting HakiOS XNU (`xnu-12377-hakios`) and real Darwin 27.2 (`24B119`) userspac
   - Full power, clock, and reset bringup (`display-pmu` `0x2a` on `i2c3`, 24 MHz `PMGR_TOUCH_CTL`, `GPIO[33]` reset, `SPI1` Mode 0 MSB-first).
   - HBPP firmware upload (`C1R1FC0,2`) + HIDSPI `grape` wake sequence (`0x9d` / `0xbf` / `0xaf = 0x00`) compatible with both OEM `BCM15951` and aftermarket iPhone X screens.
   - Interrupt-gated (`aop-gpio[21]`) 2 MHz HIDSPI polling, dynamic `0xd9` sensor geometry (`6458 x 13977`), and live `0x43`/`0x44`/`0x45` multi-finger tracking streaming directly into `/dev/hakios-touch` (`hakios_touch_post()`).
-- **A11 CPU Performance**: All 6 cores (`4E + 2P`) enabled with APSC DVFS P-state boost (`a11_ecpu_ps=6`, `a11_pcpu_ps=7`).
+- **A11 CPU Performance**: All 6 cores (`4E + 2P`) enabled with thermally safe APSC DVFS P-states (`a11_ecpu_ps=4`, `a11_pcpu_ps=5`).
+- **Apple SPMI & Power/Button Bringup (`apple_smc.c`)**:
+  - Direct Apple `spmi,gen0` (`0x235180700`) communication with Dialog `pmu,d2422` (`SID 0xf`) and PA Semi I2C (`smc-i2c1` -> Tristar `0x1a`).
+  - Safe read-only GPIO/SPMI watcher (`aop-gpio`, `gpio`, `smc-gpio`, `d2422`) for mapping physical buttons.
 - **Darwin 27 Userspace**:
   - `arm64e` `LDAPR*` instruction emulation on A11 (`osfmk/arm64/a64emu.c`).
   - Multi-entry `exec_swap` + restore-less boot task stubs (`fsck`, `seputil`, `init_data_protection`, `mount`, `tzinit`).
@@ -21,8 +24,9 @@ Booting HakiOS XNU (`xnu-12377-hakios`) and real Darwin 27.2 (`24B119`) userspac
 
 ## Work in Progress
 - Physical side/volume buttons on `D221AP` (`/buttons` PMU/GPIO mapping).
+- USB charging current & battery gauge bringup (SMC / Tigris).
 - Hardware GPU acceleration (Apple A11 `AGX G10P`; currently software rendering on CPU).
-- Wi-Fi, audio, and battery/backlight polish.
+- Wi-Fi, audio, and backlight polish.
 
 ## Contents
 - `auto_boot.py` — PongoOS loader, USB UBLK server, live log drain, and USB touch/button injector (`ios27/touch_cmd.txt`).
@@ -42,3 +46,7 @@ Booting HakiOS XNU (`xnu-12377-hakios`) and real Darwin 27.2 (`24B119`) userspac
    - `swipe 32768 63000 32768 15000 500`
    - `tap 32768 32768`
    - `volup` / `voldown` / `lock`
+
+## Developers
+- **[@sashayop1](https://github.com/sashayop1)** — Hardware testing, project lead & maintainer
+- **Antigravity (Google DeepMind / Gemini)** — AI Co-Developer (XNU kernel porting, `apple_touch.c` / `apple_smc.c` drivers, reverse engineering & automation)

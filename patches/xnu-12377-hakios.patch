@@ -1,15 +1,658 @@
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 739089d..1652205 100644
+index 739089d..8f34d0e 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -122,6 +122,7 @@ bsd/dev/board/ssc.c	standard
+@@ -122,6 +122,8 @@ bsd/dev/board/ssc.c	standard
  bsd/dev/board/fastrpc.c	standard
  bsd/dev/board/fts.c	standard
  bsd/dev/board/ft5x06.c	standard
 +bsd/dev/board/apple_touch.c	standard
++bsd/dev/board/apple_smc.c	standard
  bsd/dev/board/cputop.c	standard
  bsd/dev/board/buttons.c	standard
  bsd/dev/board/rtc.c	standard
+diff --git a/bsd/dev/board/apple_smc.c b/bsd/dev/board/apple_smc.c
+new file mode 100644
+index 0000000..2cffa1f
+--- /dev/null
++++ b/bsd/dev/board/apple_smc.c
+@@ -0,0 +1,636 @@
++/*
++ * Apple iPhone X (D221AP / T8015) SMC (System Management Controller) RTKit driver.
++ *
++ * Brings up /arm-io/smc over the T8015 ASC/IOP mailbox for:
++ *   - Charger / USB current limit control (smc-charger / Tigris)
++ *   - Battery gas gauge (SoC, voltage, current, charging status)
++ *   - Physical buttons (smc-pmu: side/lock, volume up, volume down)
++ *
++ * Boot arguments:
++ *   apple_smc=0          disable the driver
++ *   apple_smc_steps=1    read-only DT + mailbox register snapshot
++ *   apple_smc_steps=2    RTKit handshake + read-only SMC key probe (default)
++ */
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <pexpert/arm/protos.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <sys/systm.h>
++
++#include "board.h"
++#include "kernel.h"
++#include "log.h"
++
++HAKIOS_DEFINE_SAY(true)
++
++#define HAKIOS_MMIO_SYNC
++#include "mmio.h"
++#include "time.h"
++
++/* Apple ASC / T8015 / M3 Mailbox register offsets (Linux drivers/soc/apple/mailbox.c) */
++#define MBOX_CTRL_FULL          (1u << 16)
++#define MBOX_CTRL_EMPTY         (1u << 17)
++
++#define MBOX_T8015_A2I_CTRL     0x108u
++#define MBOX_T8015_I2A_CTRL     0x10cu
++#define MBOX_ASC_A2I_CTRL       0x110u
++#define MBOX_ASC_I2A_CTRL       0x114u
++#define MBOX_ASC_A2I_SEND0      0x800u
++#define MBOX_ASC_A2I_SEND1      0x808u
++#define MBOX_ASC_I2A_RECV0      0x830u
++#define MBOX_ASC_I2A_RECV1      0x838u
++
++#define MBOX_M3_IRQ_EN          0x48u
++#define MBOX_M3_IRQ_ACK         0x4cu
++#define MBOX_M3_A2I_CTRL        0x50u
++#define MBOX_M3_A2I_SEND0       0x60u
++#define MBOX_M3_A2I_SEND1       0x68u
++#define MBOX_M3_I2A_CTRL        0x80u
++#define MBOX_M3_I2A_RECV0       0xa0u
++#define MBOX_M3_I2A_RECV1       0xa8u
++
++/* RTKit protocol constants (Linux drivers/soc/apple/rtkit.c) */
++#define RTKIT_EP_MGMT                   0u
++#define RTKIT_EP_CRASHLOG               1u
++#define RTKIT_EP_SYSLOG                 2u
++#define RTKIT_EP_DEBUG                  3u
++#define RTKIT_EP_IOREPORT               4u
++#define RTKIT_EP_OSLOG                  8u
++#define RTKIT_EP_SMC                    0x20u
++
++#define RTKIT_MGMT_TYPE_SHIFT           52u
++#define RTKIT_MGMT_TYPE_MASK            0xffULL
++#define RTKIT_MGMT_HELLO                1ULL
++#define RTKIT_MGMT_HELLO_REPLY          2ULL
++#define RTKIT_MGMT_STARTEP              5ULL
++#define RTKIT_MGMT_SET_IOP_PWR          6ULL
++#define RTKIT_MGMT_SET_IOP_PWR_ACK      7ULL
++#define RTKIT_MGMT_EPMAP                8ULL
++#define RTKIT_MGMT_EPMAP_REPLY          8ULL
++#define RTKIT_MGMT_SET_AP_PWR           11ULL
++#define RTKIT_MGMT_SET_AP_PWR_ACK       11ULL
++
++#define RTKIT_PWR_ON                    0x20ULL
++
++/* SMC RTKit protocol (Linux drivers/mfd/macsmc.c) */
++#define SMC_MSG_READ_KEY                0x10ULL
++#define SMC_MSG_WRITE_KEY               0x11ULL
++#define SMC_MSG_GET_KEY_BY_INDEX        0x12ULL
++#define SMC_MSG_GET_KEY_INFO            0x13ULL
++#define SMC_MSG_INITIALIZE              0x17ULL
++#define SMC_MSG_NOTIFICATION            0x18ULL
++
++#define SMC_KEY4(a, b, c, d) \
++	(((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \
++	 ((uint32_t)(uint8_t)(c) << 8)  | ((uint32_t)(uint8_t)(d)))
++
++struct apple_smc_state {
++	DTEntry     smc_ent;
++	vm_offset_t mbox_va;
++	uint64_t    mbox_pa;
++	uint64_t    mbox_sz;
++	vm_offset_t sram_va;
++	uint64_t    sram_pa;
++	uint64_t    sram_sz;
++	vm_offset_t shmem_va;
++	uint64_t    shmem_iova;
++
++	/* Selected mailbox register offsets */
++	uint32_t    a2i_ctrl;
++	uint32_t    a2i_send0;
++	uint32_t    a2i_send1;
++	uint32_t    i2a_ctrl;
++	uint32_t    i2a_recv0;
++	uint32_t    i2a_recv1;
++	bool        is_m3;
++
++	uint8_t     msg_id;
++	bool        rtkit_ready;
++	bool        smc_ready;
++	uint32_t    key_count;
++	int         mode;
++	int         steps;
++};
++
++static struct apple_smc_state g_smc;
++
++#if 0
++static inline uint64_t
++rd64(vm_offset_t addr)
++{
++	uint64_t v = *(volatile uint64_t *)addr;
++	__asm__ volatile("dsb sy" ::: "memory");
++	return v;
++}
++
++static inline void
++wr64(vm_offset_t addr, uint64_t val)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint64_t *)addr = val;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static int
++mbox_send(uint8_t ep, uint64_t msg0)
++{
++	for (int i = 0; i < 5000; i++) {
++		if ((rd(g_smc.mbox_va + g_smc.a2i_ctrl) & MBOX_CTRL_FULL) == 0u) {
++			wr64(g_smc.mbox_va + g_smc.a2i_send0, msg0);
++			wr(g_smc.mbox_va + g_smc.a2i_send1, (uint32_t)ep);
++			return 0;
++		}
++		spin_us(20);
++	}
++	say("apple_smc: mbox_send timeout (ep=0x%02x msg=0x%llx ctrl=0x%x)\n",
++	    ep, (unsigned long long)msg0, rd(g_smc.mbox_va + g_smc.a2i_ctrl));
++	return -1;
++}
++
++static bool
++mbox_try_recv(uint8_t *ep_out, uint64_t *msg0_out)
++{
++	uint32_t ctrl = rd(g_smc.mbox_va + g_smc.i2a_ctrl);
++	if (ctrl & MBOX_CTRL_EMPTY) {
++		return false;
++	}
++	uint64_t m0 = rd64(g_smc.mbox_va + g_smc.i2a_recv0);
++	uint32_t m1 = rd(g_smc.mbox_va + g_smc.i2a_recv1);
++	if (g_smc.is_m3) {
++		wr(g_smc.mbox_va + MBOX_M3_IRQ_ACK, (1u << 3));
++	}
++	if (ep_out != NULL) {
++		*ep_out = (uint8_t)(m1 & 0xffu);
++	}
++	if (msg0_out != NULL) {
++		*msg0_out = m0;
++	}
++	return true;
++}
++
++static int
++rtkit_mgmt_send(uint64_t type, uint64_t payload)
++{
++	uint64_t msg = (payload & ~(RTKIT_MGMT_TYPE_MASK << RTKIT_MGMT_TYPE_SHIFT)) |
++	               ((type & RTKIT_MGMT_TYPE_MASK) << RTKIT_MGMT_TYPE_SHIFT);
++	return mbox_send(RTKIT_EP_MGMT, msg);
++}
++
++static void
++rtkit_handle_mgmt(uint64_t msg)
++{
++	uint64_t type = (msg >> RTKIT_MGMT_TYPE_SHIFT) & RTKIT_MGMT_TYPE_MASK;
++	if (type == RTKIT_MGMT_HELLO) {
++		uint32_t minv = (uint32_t)(msg & 0xffffu);
++		uint32_t maxv = (uint32_t)((msg >> 16) & 0xffffu);
++		uint32_t want = maxv < 12u ? maxv : 12u;
++		say("apple_smc: RTKit HELLO min=%u max=%u -> reply v%u\n", minv, maxv, want);
++		uint64_t reply = (uint64_t)want | ((uint64_t)want << 16);
++		(void)rtkit_mgmt_send(RTKIT_MGMT_HELLO_REPLY, reply);
++	} else if (type == RTKIT_MGMT_EPMAP) {
++		uint64_t base = (msg >> 32) & 0x7ULL;
++		uint32_t bmap = (uint32_t)(msg & 0xffffffffu);
++		bool last = ((msg >> 51) & 1ULL) != 0ULL;
++		say("apple_smc: RTKit EPMAP base=%llu bitmap=0x%08x last=%d\n",
++		    (unsigned long long)base, bmap, last ? 1 : 0);
++		uint64_t reply = (base << 32) | (last ? 0ULL : 1ULL);
++		(void)rtkit_mgmt_send(RTKIT_MGMT_EPMAP_REPLY, reply);
++		if (last) {
++			g_smc.rtkit_ready = true;
++		}
++	} else if (type == RTKIT_MGMT_SET_IOP_PWR_ACK) {
++		say("apple_smc: RTKit IOP_PWR_ACK state=0x%llx\n",
++		    (unsigned long long)(msg & 0xffffULL));
++	} else {
++		say("apple_smc: RTKit MGMT rx type=%llu msg=0x%016llx\n",
++		    (unsigned long long)type, (unsigned long long)msg);
++	}
++}
++
++static int
++smc_wait_msg(uint8_t want_ep, uint64_t *msg_out, uint32_t timeout_ms)
++{
++	for (uint32_t t = 0; t < timeout_ms * 10u; t++) {
++		uint8_t ep = 0;
++		uint64_t m0 = 0;
++		if (mbox_try_recv(&ep, &m0)) {
++			if (ep == want_ep) {
++				if (want_ep == RTKIT_EP_SMC && (m0 & 0xffULL) == SMC_MSG_NOTIFICATION) {
++					continue;
++				}
++				if (msg_out != NULL) {
++					*msg_out = m0;
++				}
++				return 0;
++			}
++			if (ep == RTKIT_EP_MGMT) {
++				rtkit_handle_mgmt(m0);
++			} else {
++				say("apple_smc: rx ep=0x%02x msg=0x%016llx\n",
++				    ep, (unsigned long long)m0);
++			}
++		} else {
++			spin_us(100);
++		}
++	}
++	return -1;
++}
++
++static int
++smc_cmd(uint64_t cmd, uint32_t arg, uint8_t size, uint8_t wsize, uint32_t *ret_data)
++{
++	g_smc.msg_id = (uint8_t)((g_smc.msg_id + 1u) & 0xfu);
++	uint64_t msg = (cmd & 0xffULL) |
++	               ((uint64_t)g_smc.msg_id << 12) |
++	               ((uint64_t)size << 16) |
++	               ((uint64_t)wsize << 24) |
++	               ((uint64_t)arg << 32);
++	if (mbox_send(RTKIT_EP_SMC, msg) != 0) {
++		return -1;
++	}
++	uint64_t rsp = 0;
++	if (smc_wait_msg(RTKIT_EP_SMC, &rsp, 500u) != 0) {
++		say("apple_smc: cmd 0x%02llx arg=0x%08x timeout\n",
++		    (unsigned long long)cmd, arg);
++		return -1;
++	}
++	uint8_t rid = (uint8_t)((rsp >> 12) & 0xfu);
++	uint8_t res = (uint8_t)(rsp & 0xffu);
++	if (rid != g_smc.msg_id || res != 0u) {
++		return -(int)(res ? res : 1u);
++	}
++	if (ret_data != NULL) {
++		*ret_data = (uint32_t)(rsp >> 32);
++	}
++	return (int)((rsp >> 16) & 0xffu);
++}
++
++static int
++smc_read_key(uint32_t key, void *buf, size_t size)
++{
++	uint32_t rdata = 0;
++	int rlen = smc_cmd(SMC_MSG_READ_KEY, key, (uint8_t)size, 0u, &rdata);
++	if (rlen < 0) {
++		return rlen;
++	}
++	if (size <= 4u) {
++		memcpy(buf, &rdata, size);
++	} else if (g_smc.shmem_va != 0) {
++		volatile uint8_t *src = (volatile uint8_t *)g_smc.shmem_va;
++		uint8_t *dst = (uint8_t *)buf;
++		for (size_t i = 0; i < size; i++) {
++			dst[i] = src[i];
++		}
++	} else {
++		return -1;
++	}
++	return rlen;
++}
++
++static void
++smc_probe_keys(void)
++{
++	uint32_t cnt_be = 0;
++	if (smc_read_key(SMC_KEY4('#', 'K', 'E', 'Y'), &cnt_be, sizeof(cnt_be)) >= 0) {
++		g_smc.key_count = __builtin_bswap32(cnt_be);
++		say("apple_smc: #KEY = %u keys!\n", g_smc.key_count);
++	} else {
++		say("apple_smc: failed to read #KEY\n");
++		return;
++	}
++
++	/* Read common battery & charger keys */
++	static const uint32_t probe_keys[] = {
++		SMC_KEY4('B', '0', 'F', 'C'), /* Full charge capacity */
++		SMC_KEY4('B', '0', 'R', 'M'), /* Remaining capacity */
++		SMC_KEY4('B', '0', 'A', 'V'), /* Battery voltage (mV) */
++		SMC_KEY4('B', '0', 'A', 'C'), /* Battery current (mA) */
++		SMC_KEY4('B', 'R', 'S', 'C'), /* Relative state of charge (%) */
++		SMC_KEY4('B', '0', 'S', 't'), /* Battery status */
++		SMC_KEY4('C', 'H', '0', 'C'), /* Charger control / inhibit */
++		SMC_KEY4('C', 'H', '0', 'I'), /* Charger input limit / inhibit */
++		SMC_KEY4('C', 'H', '0', 'B'), /* Charger flags */
++		SMC_KEY4('C', 'H', '0', 'R'), /* Charger status/reason */
++		SMC_KEY4('C', 'H', '0', 'S'), /* Charger state */
++		SMC_KEY4('C', 'H', 'A', 'I'), /* Adapter input current */
++		SMC_KEY4('C', 'H', 'B', 'I'), /* Battery charge current */
++		SMC_KEY4('C', 'H', 'L', 'C'), /* Charger current limit */
++		SMC_KEY4('A', 'C', '-', 'W'), /* Adapter watts */
++		SMC_KEY4('A', 'C', 'I', 'D'), /* Adapter ID */
++	};
++	for (size_t i = 0; i < sizeof(probe_keys) / sizeof(probe_keys[0]); i++) {
++		uint32_t k = probe_keys[i];
++		uint8_t info[6];
++		memset(info, 0, sizeof(info));
++		int rc = smc_cmd(SMC_MSG_GET_KEY_INFO, k, 6u, 0u, NULL);
++		if (rc < 0) {
++			continue;
++		}
++		if (g_smc.shmem_va != 0) {
++			for (int j = 0; j < 6; j++) {
++				info[j] = ((volatile uint8_t *)g_smc.shmem_va)[j];
++			}
++		}
++		uint8_t klen = info[0];
++		uint8_t val[16];
++		memset(val, 0, sizeof(val));
++		size_t rsz = (klen > 0 && klen <= sizeof(val)) ? klen : 4u;
++		int rlen = smc_read_key(k, val, rsz);
++		if (rlen >= 0) {
++			say("apple_smc: key '%c%c%c%c' type='%c%c%c%c' len=%u flags=0x%02x val=%02x %02x %02x %02x\n",
++			    (char)(k >> 24), (char)(k >> 16), (char)(k >> 8), (char)k,
++			    (char)info[1], (char)info[2], (char)info[3], (char)info[4],
++			    klen, info[5], val[0], val[1], val[2], val[3]);
++		}
++	}
++
++	/* Also list first 40 keys starting with CH, B0, BC, BT, UB */
++	uint32_t listed = 0;
++	uint32_t limit = g_smc.key_count < 1200u ? g_smc.key_count : 1200u;
++	char listbuf[160];
++	size_t lpos = 0;
++	for (uint32_t idx = 0; idx < limit && listed < 48u; idx++) {
++		uint32_t kbe = 0;
++		if (smc_cmd(SMC_MSG_GET_KEY_BY_INDEX, idx, 0u, 0u, &kbe) < 0) {
++			break;
++		}
++		uint32_t k = __builtin_bswap32(kbe);
++		char c0 = (char)(k >> 24);
++		char c1 = (char)(k >> 16);
++		if ((c0 == 'C' && c1 == 'H') || (c0 == 'B' && (c1 == '0' || c1 == 'C' || c1 == 'T' || c1 == 'R')) ||
++		    (c0 == 'U' && c1 == 'B')) {
++			int w = snprintf(listbuf + lpos, sizeof(listbuf) - lpos, "%s%c%c%c%c",
++			    lpos ? " " : "", c0, c1, (char)(k >> 8), (char)k);
++			if (w > 0) {
++				lpos += (size_t)w;
++			}
++			listed++;
++			if (lpos > 110u) {
++				say("apple_smc: keys: %s\n", listbuf);
++				lpos = 0;
++			}
++		}
++	}
++	if (lpos > 0) {
++		say("apple_smc: keys: %s\n", listbuf);
++	}
++}
++
++static bool
++smc_name_interesting(const char *s)
++{
++	static const char * const kws[] = {
++		"i2c", "charg", "tigris", "pmu", "bat", "gas", "hdq",
++		"smc", "tristar", "hydra", "spmi", "button", "acorn"
++	};
++	for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++) {
++		if (strnstr(s, kws[i], 64) != NULL) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++smc_walk_dt(DTEntry node, const char *prefix, int depth)
++{
++	OpaqueDTEntryIterator iter;
++	DTEntry child = NULL;
++
++	if (depth > 3 || SecureDTInitEntryIterator(node, &iter) != kSuccess) {
++		return;
++	}
++	while (SecureDTIterateEntries(&iter, &child) == kSuccess) {
++		void const *prop = NULL;
++		unsigned int psz = 0;
++		char name[48] = { 0 };
++		char compat[48] = { 0 };
++		char path[128];
++
++		if (SecureDTGetProperty(child, "name", &prop, &psz) == kSuccess && prop && psz > 0) {
++			size_t n = psz < sizeof(name) - 1 ? psz : sizeof(name) - 1;
++			memcpy(name, prop, n);
++			name[n] = '\0';
++		}
++		if (SecureDTGetProperty(child, "compatible", &prop, &psz) == kSuccess && prop && psz > 0) {
++			size_t n = psz < sizeof(compat) - 1 ? psz : sizeof(compat) - 1;
++			memcpy(compat, prop, n);
++			compat[n] = '\0';
++		}
++		snprintf(path, sizeof(path), "%s/%s", prefix, name);
++		if (smc_name_interesting(name) || smc_name_interesting(compat)) {
++			uint64_t r0 = 0, r1 = 0;
++			uint32_t cg = 0;
++			if (SecureDTGetProperty(child, "reg", &prop, &psz) == kSuccess && prop && psz >= 8u) {
++				const uint64_t *r = (const uint64_t *)prop;
++				r0 = r[0];
++				if (psz >= 16u) {
++					r1 = r[1];
++				}
++			}
++			if (SecureDTGetProperty(child, "clock-gates", &prop, &psz) == kSuccess && prop && psz >= 4u) {
++				cg = ((const uint32_t *)prop)[0];
++			}
++			say("apple_smc: DT %s compat='%s' reg=[0x%llx,0x%llx] cg=0x%x\n",
++			    path, compat, (unsigned long long)r0, (unsigned long long)r1, cg);
++		}
++		smc_walk_dt(child, path, depth + 1);
++	}
++}
++#endif
++
++extern int hakios_apple_pmgr_enable_id(uint16_t id);
++
++/* Apple spmi,gen0 (Linux drivers/spmi/spmi-apple-controller.c) */
++#define SPMI_STATUS_REG         0x0u
++#define SPMI_CMD_REG            0x4u
++#define SPMI_RSP_REG            0x8u
++#define SPMI_RX_FIFO_EMPTY      (1u << 24)
++#define SPMI_CMD_EXT_READL      0x38u
++
++static int
++apple_spmi_read(vm_offset_t base, uint8_t sid, uint16_t saddr, uint8_t *buf, size_t len)
++{
++	if (len == 0 || len > 8) {
++		return -1;
++	}
++	for (int d = 0; d < 16; d++) {
++		if (rd(base + SPMI_STATUS_REG) & SPMI_RX_FIFO_EMPTY) {
++			break;
++		}
++		(void)rd(base + SPMI_RSP_REG);
++	}
++	uint32_t cmd = (uint32_t)SPMI_CMD_EXT_READL |
++	               ((uint32_t)sid << 8) |
++	               ((uint32_t)saddr << 16) |
++	               (uint32_t)(len - 1u) |
++	               (1u << 15);
++	wr(base + SPMI_CMD_REG, cmd);
++	for (int t = 0; t < 2000; t++) {
++		if ((rd(base + SPMI_STATUS_REG) & SPMI_RX_FIFO_EMPTY) == 0u) {
++			break;
++		}
++		spin_us(10);
++	}
++	if (rd(base + SPMI_STATUS_REG) & SPMI_RX_FIFO_EMPTY) {
++		return -1;
++	}
++	(void)rd(base + SPMI_RSP_REG);
++	size_t got = 0;
++	while (got < len) {
++		for (int t = 0; t < 2000; t++) {
++			if ((rd(base + SPMI_STATUS_REG) & SPMI_RX_FIFO_EMPTY) == 0u) {
++				break;
++			}
++			spin_us(10);
++		}
++		if (rd(base + SPMI_STATUS_REG) & SPMI_RX_FIFO_EMPTY) {
++			return -1;
++		}
++		uint32_t w = rd(base + SPMI_RSP_REG);
++		for (int i = 0; i < 4 && got < len; i++) {
++			buf[got++] = (uint8_t)((w >> (8 * i)) & 0xffu);
++		}
++	}
++	return 0;
++}
++
++static void
++apple_smc_thread(void *arg, wait_result_t wr_res)
++{
++#pragma unused(arg, wr_res)
++	uint64_t soc_base = (uint64_t)pe_arm_get_soc_base_phys();
++
++	thread_set_thread_name(current_thread(), "hakios_apple_smc");
++	sleep_ms(3000);
++
++	vm_offset_t aop_va  = ml_io_map((vm_offset_t)(soc_base + 0x340f0000ULL), 0x1000u);
++	vm_offset_t gpio_va = ml_io_map((vm_offset_t)(soc_base + 0x33100000ULL), 0x1000u);
++	vm_offset_t sg_va   = ml_io_map((vm_offset_t)(soc_base + 0x36024000ULL), 0x1000u);
++	vm_offset_t spmi_va = ml_io_map((vm_offset_t)(soc_base + 0x35180700ULL), 0x100u);
++
++	static uint32_t prev_aop[49];
++	static uint8_t  hit_aop[49];
++	static uint32_t prev_gpio[240];
++	static uint8_t  hit_gpio[240];
++	static uint32_t prev_sg[6];
++	static uint8_t  prev_pmu[0x1000];
++	static uint8_t  hit_pmu[0x1000];
++	bool have_pmu = false;
++
++	if (aop_va != 0) {
++		for (int i = 0; i < 49; i++) {
++			prev_aop[i] = rd(aop_va + (uint32_t)(i * 4));
++		}
++	}
++	if (gpio_va != 0) {
++		for (int i = 0; i < 240; i++) {
++			prev_gpio[i] = rd(gpio_va + (uint32_t)(i * 4));
++		}
++	}
++	if (sg_va != 0) {
++		for (int i = 0; i < 6; i++) {
++			prev_sg[i] = rd(sg_va + (uint32_t)(i * 4));
++		}
++	}
++	if (spmi_va != 0) {
++		have_pmu = true;
++		for (uint16_t off = 0; off < sizeof(prev_pmu); off += 8u) {
++			if (apple_spmi_read(spmi_va, 0xfu, off, &prev_pmu[off], 8u) != 0) {
++				have_pmu = false;
++				break;
++			}
++		}
++	}
++
++	say("apple_smc: watching aop[49]+gpio[240]+smc_gpio[6]+d2422[0..0xfff] (pmu=%d) for 90s...\n",
++	    have_pmu ? 1 : 0);
++
++	for (int iter = 0; iter < 600; iter++) {
++		sleep_ms(150);
++
++		if (aop_va != 0) {
++			for (int i = 0; i < 49; i++) {
++				if (i == 21) continue; /* touch INT */
++				uint32_t cur = rd(aop_va + (uint32_t)(i * 4));
++				if ((cur & 1u) != (prev_aop[i] & 1u)) {
++					if (hit_aop[i] < 8u) {
++						say("apple_smc: BTN aop-gpio[%d] %u -> %u (0x%08x)\n",
++						    i, prev_aop[i] & 1u, cur & 1u, cur);
++						hit_aop[i]++;
++					}
++					prev_aop[i] = cur;
++				}
++			}
++		}
++		if (gpio_va != 0) {
++			for (int i = 0; i < 240; i++) {
++				uint32_t cur = rd(gpio_va + (uint32_t)(i * 4));
++				if ((cur & 1u) != (prev_gpio[i] & 1u)) {
++					if (hit_gpio[i] < 8u) {
++						say("apple_smc: BTN gpio[%d] %u -> %u (0x%08x)\n",
++						    i, prev_gpio[i] & 1u, cur & 1u, cur);
++						hit_gpio[i]++;
++					}
++					prev_gpio[i] = cur;
++				}
++			}
++		}
++		if (sg_va != 0) {
++			for (int i = 0; i < 6; i++) {
++				uint32_t cur = rd(sg_va + (uint32_t)(i * 4));
++				if ((cur & 1u) != (prev_sg[i] & 1u)) {
++					say("apple_smc: BTN smc-gpio[%d] %u -> %u (0x%08x)\n",
++					    i, prev_sg[i] & 1u, cur & 1u, cur);
++					prev_sg[i] = cur;
++				}
++			}
++		}
++		if (have_pmu) {
++			for (uint16_t off = 0; off < sizeof(prev_pmu); off += 8u) {
++				uint8_t cur[8];
++				if (apple_spmi_read(spmi_va, 0xfu, off, cur, 8u) != 0) {
++					continue;
++				}
++				for (int j = 0; j < 8; j++) {
++					uint16_t r = off + (uint16_t)j;
++					if (cur[j] != prev_pmu[r]) {
++						if (hit_pmu[r] < 4u) {
++							say("apple_smc: BTN d2422[0x%04x] 0x%02x -> 0x%02x\n",
++							    r, prev_pmu[r], cur[j]);
++							hit_pmu[r]++;
++						}
++						prev_pmu[r] = cur[j];
++					}
++				}
++			}
++		}
++	}
++
++	say("apple_smc: watch complete\n");
++	thread_terminate(current_thread());
++}
++
++void
++hakios_apple_smc_init(void)
++{
++	const struct hakios_board *board = hakios_board();
++	thread_t th = THREAD_NULL;
++
++	if (board == NULL || strcmp(board->name, "apple-d221") != 0) {
++		return;
++	}
++	g_smc.mode = 1;
++	g_smc.steps = 2;
++	PE_parse_boot_argn("apple_smc", &g_smc.mode, sizeof(g_smc.mode));
++	PE_parse_boot_argn("apple_smc_steps", &g_smc.steps, sizeof(g_smc.steps));
++	if (g_smc.mode == 0 || g_smc.steps == 0) {
++		return;
++	}
++	if (kernel_thread_start(apple_smc_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
 diff --git a/bsd/dev/board/apple_touch.c b/bsd/dev/board/apple_touch.c
 new file mode 100644
 index 0000000..0e46c50
@@ -1493,16 +2136,18 @@ index 0000000..6a6ccfd
 +
 +#endif /* _HAKIOS_APPLE_TOUCH_FW_H */
 diff --git a/bsd/dev/board/drivers.c b/bsd/dev/board/drivers.c
-index 4f13023..49ddb09 100644
+index 4f13023..1465339 100644
 --- a/bsd/dev/board/drivers.c
 +++ b/bsd/dev/board/drivers.c
-@@ -164,6 +164,10 @@ hakios_drivers_init(void)
+@@ -164,6 +164,12 @@ hakios_drivers_init(void)
  		hakios_sparse_init();  /* /dev/rsp0: part of an image too big to hold */
  	}
  	hakios_ublk_init();  /* /dev/ublk0: USB bulk block device (root_apfs=ublk0) */
 +	{
 +		extern void hakios_apple_touch_init(void);
++		extern void hakios_apple_smc_init(void);
 +		hakios_apple_touch_init();  /* Apple T8015 D221AP SPI multitouch */
++		hakios_apple_smc_init();    /* Apple T8015 D221AP SMC RTKit (charger/battery/buttons) */
 +	}
  #if APFS
  	if (CONFIG_APFS_CHECK) {
@@ -1521,3 +2166,45 @@ index f6edb05..a880812 100644
  				uint32_t v = *(volatile uint32_t *)(aop_gpio_base + p * 4u);
  				uint8_t b = (uint8_t)(v & 1u);
  				if (!gpio_snap_init) {
+diff --git a/osfmk/arm64/psci_smp.c b/osfmk/arm64/psci_smp.c
+index c5d7204..f8ba3de 100644
+--- a/osfmk/arm64/psci_smp.c
++++ b/osfmk/arm64/psci_smp.c
+@@ -401,6 +401,37 @@ apple_pmgr_enable_name_exact(const char *target)
+ 	}
+ }
+ 
++int hakios_apple_pmgr_enable_id(uint16_t id);
++void hakios_apple_pmgr_dump_matching(void);
++
++int
++hakios_apple_pmgr_enable_id(uint16_t id)
++{
++	return apple_pmgr_enable_id(id, 0);
++}
++
++void
++hakios_apple_pmgr_dump_matching(void)
++{
++	for (uint32_t i = 0; i < apple_pmgr_dev_count; i++) {
++		const struct apple_pmgr_device *dev = &apple_pmgr_devs[i];
++		char n[17];
++		memcpy(n, dev->name, 16);
++		n[16] = '\0';
++		if (strnstr(n, "SMC", 16) || strnstr(n, "I2C", 16) ||
++		    strnstr(n, "SPMI", 16) || strnstr(n, "PMU", 16) ||
++		    strnstr(n, "GPIO", 16)) {
++			uint64_t pa = 0;
++			vm_offset_t va = apple_pmgr_dev_va(dev, &pa);
++			uint32_t val = (va != 0) ? *(volatile uint32_t *)va : 0xdeadbeefu;
++			char line[128];
++			snprintf(line, sizeof(line), "apple_smc: PMGR id=0x%04x name=%s pa=0x%llx val=0x%08x\n",
++			    (unsigned)apple_pmgr_dev_id(dev), n, (unsigned long long)pa, val);
++			loader_log_line(line);
++		}
++	}
++}
++
+ static void
+ apple_pmgr_enable_cpu(int cpu, uint32_t phys_id)
+ {
