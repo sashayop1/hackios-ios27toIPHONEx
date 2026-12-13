@@ -48,5 +48,5 @@
    - `volup` / `voldown` / `lock`
 
 ## Разработчики
-- **[@sashayop1](https://github.com/sashayop1)** — тестирование на железе, автор и мейнтейнер проекта
+- **[@sashayop1](https://github.com/sashayop1) / [@kentexno](https://github.com/kentexno)** — тестирование на железе, автор и мейнтейнер проекта
 - **Antigravity (Google DeepMind / Gemini)** — AI-соразработчик (портирование ядра XNU, драйверы `apple_touch.c` / `apple_smc.c`, реверс-инжиниринг и автоматизация)
