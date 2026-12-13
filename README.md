@@ -2,6 +2,8 @@
 
 🌐 **English** | [Русский](README.ru.md)
 
+![Co-authored with Antigravity (Google DeepMind / Gemini)](https://img.shields.io/badge/Co--authored%20with-Antigravity%20%28Google%20DeepMind%20%2F%20Gemini%29-4285F4?logo=googlegemini&logoColor=white)
+
 Booting HakiOS XNU (`xnu-12377-hakios`) and real Darwin 27.2 (`24B119`) userspace through `SpringBoard` (Lock Screen & Home Screen) on a physical **iPhone X (`D221AP`, `T8015`)** via DFU + checkm8/palera1n + PongoOS + custom USB block device (`/dev/ublk0`).
 
 ## What Works

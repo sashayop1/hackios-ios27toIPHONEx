@@ -2,6 +2,8 @@
 
 🌐 [English](README.md) | **Русский**
 
+![Разработано совместно с Antigravity (Google DeepMind / Gemini)](https://img.shields.io/badge/Co--authored%20with-Antigravity%20%28Google%20DeepMind%20%2F%20Gemini%29-4285F4?logo=googlegemini&logoColor=white)
+
 Запуск ядра HakiOS XNU (`xnu-12377-hakios`) и настоящего userspace Darwin 27.2 (`24B119`) вплоть до `SpringBoard` (экран блокировки и рабочий стол) на физическом **iPhone X (`D221AP`, `T8015`)** через DFU + checkm8/palera1n + PongoOS + кастомное USB-блочное устройство (`/dev/ublk0`).
 
 ## Что уже работает
