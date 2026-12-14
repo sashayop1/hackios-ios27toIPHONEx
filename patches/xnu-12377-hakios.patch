@@ -14,10 +14,10 @@ index 739089d..5bcf105 100644
  bsd/dev/board/rtc.c	standard
 diff --git a/bsd/dev/board/apple_agx.c b/bsd/dev/board/apple_agx.c
 new file mode 100644
-index 0000000..f0b896f
+index 0000000..55340cb
 --- /dev/null
 +++ b/bsd/dev/board/apple_agx.c
-@@ -0,0 +1,517 @@
+@@ -0,0 +1,722 @@
 +/*
 + * Apple iPhone X (D221AP / T8015) AGX G10P GPU driver.
 + *
@@ -123,6 +123,10 @@ index 0000000..f0b896f
 +	vm_offset_t reg1_va;
 +	vm_offset_t fw_va;
 +	uint64_t fw_pa;
++	vm_offset_t crash_va;
++	size_t crash_sz;
++	vm_offset_t init_va;
++	uint64_t init_pa;
 +	uint64_t ep_bitmap[4];
 +};
 +
@@ -363,6 +367,8 @@ index 0000000..f0b896f
 +				    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
 +					FlushPoC_DcacheRegion(cva, bytes);
 +					cpa = (uint64_t)kvtophys(cva);
++					g_agx.crash_va = cva;
++					g_agx.crash_sz = bytes;
 +				}
 +				say("apple_agx: CRASHLOG BUF_REQ npages=%u req_iova=0x%llx -> pa=0x%llx\n",
 +				    npages, (unsigned long long)req_iova, (unsigned long long)cpa);
@@ -372,7 +378,7 @@ index 0000000..f0b896f
 +			}
 +		}
 +
-+		if (pwr_acked && tick > 150) {
++		if (pwr_acked && tick > 80) {
 +			break;
 +		}
 +		sleep_ms(10);
@@ -383,6 +389,200 @@ index 0000000..f0b896f
 +	    rd(g_agx.reg0_va + AKF_A2I_CTRL),
 +	    rd(g_agx.reg0_va + AKF_I2A_CTRL),
 +	    rd(g_agx.reg0_va + AKF_I2A_CTRL_ALT));
++}
++
++static void
++agx_dump_crashlog_ascii(void)
++{
++	if (g_agx.crash_va == 0 || g_agx.crash_sz == 0) {
++		return;
++	}
++	FlushPoC_DcacheRegion(g_agx.crash_va, g_agx.crash_sz);
++	__asm__ volatile("dsb sy" ::: "memory");
++	const uint8_t *p = (const uint8_t *)g_agx.crash_va;
++	int nonzero = 0;
++	for (size_t i = 0; i < g_agx.crash_sz; i++) {
++		if (p[i] != 0) nonzero++;
++	}
++	say("apple_agx: crashlog buf nonzero_bytes=%d/%zu\n", nonzero, g_agx.crash_sz);
++	if (nonzero == 0) {
++		return;
++	}
++	/* Print any readable ASCII runs >= 5 chars (up to 16 lines) */
++	char line[128];
++	int printed = 0;
++	size_t i = 0;
++	while (i < g_agx.crash_sz && printed < 16) {
++		if (p[i] >= 32 && p[i] < 127) {
++			size_t len = 0;
++			while (i < g_agx.crash_sz && p[i] >= 32 && p[i] < 127 && len < sizeof(line) - 1) {
++				line[len++] = (char)p[i++];
++			}
++			line[len] = '\0';
++			if (len >= 5) {
++				say("apple_agx: CRASHLOG[%d]: %s\n", printed++, line);
++			}
++		} else {
++			i++;
++		}
++	}
++	/* Walk RTKit CLHE sections (header is 0x20 bytes; each section hdr: [0]=tag, [1]=0xefefefef, [2]=ver, [3]=size) */
++	const uint32_t *h = (const uint32_t *)p;
++	say("apple_agx: CRASHLOG hdr: %08x %08x sz=0x%x nsec=%u\n", h[0], h[1], h[2], h[3]);
++	size_t off = 0x20u;
++	uint32_t max_sz = h[2] < g_agx.crash_sz ? h[2] : (uint32_t)g_agx.crash_sz;
++	for (uint32_t s = 0; s < 16u && off + 16u <= max_sz; s++) {
++		const uint32_t *sh = (const uint32_t *)(p + off);
++		uint32_t tag = sh[0];
++		uint32_t ssz = sh[3];
++		if (tag == 0 || tag == 0xefefefefu || ssz < 16u) break;
++		say("apple_agx: CRASHLOG sec[%u]@0x%zx tag=%08x('%c%c%c%c') sz=0x%x\n",
++		    s, off, tag,
++		    (char)((tag >> 24) & 0xff), (char)((tag >> 16) & 0xff),
++		    (char)((tag >> 8) & 0xff), (char)(tag & 0xff), ssz);
++		/* Dump payload of every non-Cver/Cmbx section (especially Cexc/Creg/Cstr/Ctim) */
++		if (tag != 0x43766572u && tag != 0x436d6278u && off + 16u + 32u <= g_agx.crash_sz) {
++			const uint32_t *w = (const uint32_t *)(p + off + 16u);
++			uint32_t nwords = (ssz - 16u) / 4u;
++			if (nwords > 24u) nwords = 24u;
++			for (uint32_t j = 0; j < nwords; j += 8u) {
++				say("apple_agx:   +%02x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++				    j * 4u,
++				    j + 0 < nwords ? w[j + 0] : 0u, j + 1 < nwords ? w[j + 1] : 0u,
++				    j + 2 < nwords ? w[j + 2] : 0u, j + 3 < nwords ? w[j + 3] : 0u,
++				    j + 4 < nwords ? w[j + 4] : 0u, j + 5 < nwords ? w[j + 5] : 0u,
++				    j + 6 < nwords ? w[j + 6] : 0u, j + 7 < nwords ? w[j + 7] : 0u);
++			}
++		}
++		off += (ssz + 3u) & ~3u;
++	}
++}
++
++struct agx_mem_desc {
++	uint32_t fw_va;
++	uint32_t pfn;
++	uint32_t reserved;
++	uint16_t num_pages;
++	uint16_t flags;
++};
++
++static void
++agx_step4_initdata_probe(uint64_t soc_base)
++{
++	(void)soc_base;
++	const size_t init_sz = 256u * 1024u;
++	if (kmem_alloc_contig(kernel_map, &g_agx.init_va, init_sz, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		say("apple_agx: Step 4b — kmem_alloc_contig(256KB) failed\n");
++		return;
++	}
++	/* Layout inside 256KB contiguous DMA buffer (all 16KB aligned):
++	 *   +0x00000 (16KB): AGFInitData (152 bytes copied by G10P FW)
++	 *     +24  (0x18):   RegionB fw_va = 0x93004000
++	 *     +28  (0x1c):   RegionC fw_va = 0x93010000 (64KB!)
++	 *     +32  (0x20):   RegionA fw_va = 0x93000000
++	 *     +140 (0x8c):   uint64_t mem_desc_pa
++	 *     +148 (0x94):   uint32_t num_mem_descs = 4
++	 *   +0x04000 (16KB): mem_desc table (16 bytes/entry)
++	 *   +0x08000 (16KB): RegionA (fw_va 0x93000000, 4 x 4KB pages)
++	 *   +0x0c000 (16KB): RegionB (fw_va 0x93004000, 4 x 4KB pages) -> +252 = HwDataA fw_va
++	 *   +0x10000 (16KB): HwDataA (fw_va 0x93008000, 4 x 4KB pages) -> +1600 = SGX PA (0x204000000)
++	 *   +0x20000 (64KB): RegionC (fw_va 0x93010000, 16 x 4KB pages — covers +0xb188..+0xb358!)
++	 */
++	g_agx.init_pa = (uint64_t)kvtophys(g_agx.init_va);
++	uint64_t mem_desc_pa = g_agx.init_pa + 0x04000ULL;
++	uint64_t regA_pa     = g_agx.init_pa + 0x08000ULL;
++	uint64_t regB_pa     = g_agx.init_pa + 0x0c000ULL;
++	uint64_t hwA_pa      = g_agx.init_pa + 0x10000ULL;
++	uint64_t hwB_pa      = g_agx.init_pa + 0x14000ULL;
++	uint64_t regC_pa     = g_agx.init_pa + 0x20000ULL;
++	uint64_t pwr_pa      = g_agx.init_pa + 0x30000ULL;
++
++	const uint32_t regA_fva = 0x93000000u;
++	const uint32_t regB_fva = 0x93004000u;
++	const uint32_t hwA_fva  = 0x93008000u;
++	const uint32_t hwB_fva  = 0x9300c000u;
++	const uint32_t regC_fva = 0x93010000u;
++	const uint32_t pwr_fva  = 0x93020000u;
++
++	uint8_t *base = (uint8_t *)g_agx.init_va;
++	struct agx_mem_desc *md = (struct agx_mem_desc *)(base + 0x04000u);
++	md[0] = (struct agx_mem_desc){ regA_fva, (uint32_t)(regA_pa >> 12), 0,  4, 1 }; /* RegionA: uncached */
++	md[1] = (struct agx_mem_desc){ regB_fva, (uint32_t)(regB_pa >> 12), 0,  4, 3 }; /* RegionB: cached */
++	md[2] = (struct agx_mem_desc){ hwA_fva,  (uint32_t)(hwA_pa  >> 12), 0,  4, 3 }; /* HwDataA: cached */
++	md[3] = (struct agx_mem_desc){ hwB_fva,  (uint32_t)(hwB_pa  >> 12), 0,  4, 3 }; /* HwDataB: cached */
++	md[4] = (struct agx_mem_desc){ regC_fva, (uint32_t)(regC_pa >> 12), 0, 16, 3 }; /* RegionC: 64KB cached */
++	md[5] = (struct agx_mem_desc){ pwr_fva,  (uint32_t)(pwr_pa  >> 12), 0,  8, 3 }; /* PowerData: 32KB cached */
++
++	/* RegionB[0..104]: 13 pairs of (channel_state_fva, channel_ring_fva) checked by G10P hasPendingWork (0x6d94) */
++	for (uint32_t ch = 0; ch < 13u; ch++) {
++		uint32_t st_fva = regB_fva + 0x1000u + ch * 64u;
++		uint32_t rb_fva = regB_fva + 0x2000u + ch * 256u;
++		memcpy(base + 0x0c000u + ch * 8u + 0u, &st_fva, 4);
++		memcpy(base + 0x0c000u + ch * 8u + 4u, &rb_fva, 4);
++	}
++	/* RegionB + 236 = PowerData, + 244 = HwDataB, + 252 = HwDataA */
++	memcpy(base + 0x0c000u + 236u, &pwr_fva, 4);
++	memcpy(base + 0x0c000u + 244u, &hwB_fva, 4);
++	memcpy(base + 0x0c000u + 252u, &hwA_fva, 4);
++
++	/* HwDataA + 1600 (0x640): G10P firmware copies 0x32000..0x32d58 into (PA + 0x110000)
++	 * and remaps VA 0x32000 there! Must be valid RAM (>= 0x120000 bytes), NOT SGX MMIO! */
++	vm_offset_t scratch_va = 0;
++	uint64_t scratch_pa = 0;
++	const size_t scratch_sz = 2u * 1024u * 1024u;
++	if (kmem_alloc_contig(kernel_map, &scratch_va, scratch_sz, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		say("apple_agx: Step 4b — kmem_alloc_contig(2MB scratch) failed\n");
++		return;
++	}
++	FlushPoC_DcacheRegion(scratch_va, scratch_sz);
++	scratch_pa = (uint64_t)kvtophys(scratch_va);
++	memcpy(base + 0x10000u + 1600u, &scratch_pa, 8);
++
++	/* Populate AGFInitData (+24=RegionB, +28=RegionC, +32=RegionA, +140=mem_desc_pa, +148=6) */
++	uint32_t md_lo = (uint32_t)(mem_desc_pa & 0xffffffffu);
++	uint32_t md_hi = (uint32_t)(mem_desc_pa >> 32);
++	uint32_t md_cnt = 6u;
++	memcpy(base + 24,  &regB_fva, 4);
++	memcpy(base + 28,  &regC_fva, 4);
++	memcpy(base + 32,  &regA_fva, 4);
++	memcpy(base + 140, &md_lo, 4);
++	memcpy(base + 144, &md_hi, 4);
++	memcpy(base + 148, &md_cnt, 4);
++
++	FlushPoC_DcacheRegion(g_agx.init_va, init_sz);
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	/* G10P FW (0x19346) checks ((msg >> 48) & 0xbf) == 0x81 */
++	uint64_t init_msg = 0x0081000000000000ULL | (g_agx.init_pa & 0xfffffffffffULL);
++	say("apple_agx: Step 4b — sending InitData PA=0x%llx (6 mem_descs, PowerData @0x93020000) to ep=32\n",
++	    (unsigned long long)g_agx.init_pa);
++	agx_mbox_send(32u, init_msg);
++
++	int rx4 = 0;
++	for (int tick = 0; tick < 200; tick++) {
++		uint8_t ep = 0;
++		uint64_t m0 = 0;
++		while (agx_mbox_recv(&ep, &m0)) {
++			rx4++;
++			uint32_t type = (uint32_t)((m0 >> 52) & 0xffu);
++			say("apple_agx: Step4 RX[%d] ep=%u type=%u msg=0x%016llx\n",
++			    rx4, ep, type, (unsigned long long)m0);
++		}
++		sleep_ms(10);
++	}
++
++	FlushPoC_DcacheRegion(g_agx.init_va + 0x08000u, 256u);
++	__asm__ volatile("dsb sy" ::: "memory");
++	const uint64_t *ra = (const uint64_t *)(base + 0x08000u);
++	say("apple_agx: Step 4b — RegionA[0..3]: %016llx %016llx %016llx %016llx\n",
++	    (unsigned long long)ra[0], (unsigned long long)ra[1],
++	    (unsigned long long)ra[2], (unsigned long long)ra[3]);
++	say("apple_agx: Step 4b — RegionA[4..7]: %016llx %016llx %016llx %016llx (rx4=%d)\n",
++	    (unsigned long long)ra[4], (unsigned long long)ra[5],
++	    (unsigned long long)ra[6], (unsigned long long)ra[7], rx4);
++	agx_dump_crashlog_ascii();
 +}
 +
 +static void
@@ -512,6 +712,11 @@ index 0000000..f0b896f
 +	agx_run_rtkit_handshake();
 +
 +	say("apple_agx: Step 3 complete\n");
++
++	if (g_agx.steps >= 4) {
++		agx_step4_initdata_probe(soc_base);
++		say("apple_agx: Step 4b complete\n");
++	}
 +	thread_terminate(current_thread());
 +}
 +
@@ -525,7 +730,7 @@ index 0000000..f0b896f
 +		return;
 +	}
 +	g_agx.mode = 1;
-+	g_agx.steps = 3;
++	g_agx.steps = 4;
 +	PE_parse_boot_argn("apple_agx", &g_agx.mode, sizeof(g_agx.mode));
 +	PE_parse_boot_argn("apple_agx_steps", &g_agx.steps, sizeof(g_agx.steps));
 +	if (g_agx.mode == 0 || g_agx.steps == 0) {
