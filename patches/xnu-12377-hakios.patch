@@ -1,19 +1,543 @@
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 739089d..8f34d0e 100644
+index 739089d..5bcf105 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -122,6 +122,8 @@ bsd/dev/board/ssc.c	standard
+@@ -122,6 +122,9 @@ bsd/dev/board/ssc.c	standard
  bsd/dev/board/fastrpc.c	standard
  bsd/dev/board/fts.c	standard
  bsd/dev/board/ft5x06.c	standard
 +bsd/dev/board/apple_touch.c	standard
 +bsd/dev/board/apple_smc.c	standard
++bsd/dev/board/apple_agx.c	standard
  bsd/dev/board/cputop.c	standard
  bsd/dev/board/buttons.c	standard
  bsd/dev/board/rtc.c	standard
+diff --git a/bsd/dev/board/apple_agx.c b/bsd/dev/board/apple_agx.c
+new file mode 100644
+index 0000000..f0b896f
+--- /dev/null
++++ b/bsd/dev/board/apple_agx.c
+@@ -0,0 +1,517 @@
++/*
++ * Apple iPhone X (D221AP / T8015) AGX G10P GPU driver.
++ *
++ * Staged bring-up controlled by boot-args:
++ *   apple_agx=0          disable the driver
++ *   apple_agx_steps=1    read-only DT + PMGR discovery of /arm-io/sgx & gfx nodes
++ *   apple_agx_steps=2    power-on GFX PMGR domain (0x7c) & read-only gfx-kf mailbox snapshot
++ *   apple_agx_steps=3    load G10P ARM32 firmware (d221_agx.bin), start gfx-kf CPU, RTKit handshake
++ */
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <mach/vm_param.h>
++#include <pexpert/arm/protos.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <sys/systm.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
++#include <vm/vm_map.h>
++
++#include "board.h"
++#include "kernel.h"
++#include "log.h"
++
++HAKIOS_DEFINE_SAY(true)
++
++#define HAKIOS_MMIO_SYNC
++#include "mmio.h"
++#include "time.h"
++
++extern int hakios_apple_pmgr_enable_id(uint16_t id);
++extern void hakios_apple_pmgr_dump_gfx(void);
++extern const uint8_t *hakios_image_file(const char *dir, const char *name,
++    uint64_t *size, int *disk_out);
++
++/* T8015 gfx-kf MMIO offsets from soc_base (0x200000000) */
++#define T8015_GFX_KF_REG0_OFF   0x04d20000ULL  /* AppleA7IOPV4 (AKF) wrapper + mailbox */
++#define T8015_GFX_KF_REG0_SZ    0x20000u
++#define T8015_GFX_KF_REG1_OFF   0x04d00000ULL  /* AppleA7IOPV4GFX AGX wrapper */
++#define T8015_GFX_KF_REG1_SZ    0x20000u
++
++/* AppleA7IOPV4GFX::getRuntimeBinSize() = 0x8f000; allocate 0x90000 (36 x 16KB pages) */
++#define G10P_FW_RUNTIME_SIZE    0x8f000u
++#define G10P_FW_ALLOC_SIZE      0x90000u
++
++/* AKF v2 mailbox registers (offsets inside reg0 = 0x204d20000) */
++#define AKF_REMAP_PA_LO         0x0008u
++#define AKF_REMAP_PA_HI         0x0010u
++#define AKF_REMAP_IOVA_LO       0x0018u
++#define AKF_REMAP_IOVA_HI       0x0020u
++#define AKF_REMAP_SIZE_LO       0x0028u
++#define AKF_REMAP_SIZE_HI       0x0030u
++#define AKF_REMAP_ENABLE        0x0038u
++#define AKF_TIMER_CTRL          0x080cu
++#define AKF_I2A_CTRL_ALT        0x410cu
++#define AKF_A2I_CTRL            0x8108u
++#define AKF_I2A_CTRL            0x810cu
++#define AKF_A2I_MSG0            0x8800u
++#define AKF_A2I_MSG1            0x8808u
++#define AKF_I2A_MSG0            0x8830u
++#define AKF_I2A_MSG1            0x8838u
++#define AKF_TIME_LO             0x10030u
++#define AKF_TIME_HI             0x10038u
++
++#define AKF_MBOX_ENABLE         (1u << 0)
++#define AKF_MBOX_FULL           (1u << 16)
++#define AKF_MBOX_EMPTY          (1u << 17)
++
++/* AppleA7IOPV4GFX wrapper registers (offsets inside reg1 = 0x204d00000) */
++#define AGX_WRAP_REMAP_PA_LO    0x200cu
++#define AGX_WRAP_REMAP_PA_HI    0x2010u
++#define AGX_WRAP_REMAP_IOVA_LO  0x2014u
++#define AGX_WRAP_REMAP_IOVA_HI  0x2018u
++#define AGX_WRAP_REMAP_SIZE_LO  0x201cu
++#define AGX_WRAP_REMAP_SIZE_HI  0x2020u
++#define AGX_WRAP_CPU_CTRL       0x2048u
++
++/* RTKit Management Endpoint (EP 0) message types (bits 59:52 of msg0) */
++#define RTKIT_EP_MGMT           0u
++#define RTKIT_EP_CRASHLOG       1u
++#define RTKIT_EP_SYSLOG         2u
++#define RTKIT_EP_DEBUG          3u
++#define RTKIT_EP_IOREPORT       4u
++
++#define RTKIT_MGMT_HELLO        1u
++#define RTKIT_MGMT_HELLO_REPLY  2u
++#define RTKIT_MGMT_STARTEP      5u
++#define RTKIT_MGMT_SET_IOP_PWR  6u
++#define RTKIT_MGMT_SET_IOP_PWR_ACK 7u
++#define RTKIT_MGMT_EPMAP        8u
++#define RTKIT_MGMT_EPMAP_REPLY  8u
++#define RTKIT_MGMT_SET_AP_PWR   11u
++#define RTKIT_MGMT_SET_AP_PWR_ACK 11u
++
++#define RTKIT_PWR_STATE_ON      0x220u
++
++struct apple_agx_state {
++	int mode;
++	int steps;
++	vm_offset_t reg0_va;
++	vm_offset_t reg1_va;
++	vm_offset_t fw_va;
++	uint64_t fw_pa;
++	uint64_t ep_bitmap[4];
++};
++
++static struct apple_agx_state g_agx;
++
++static inline uint64_t
++rd64(vm_offset_t addr)
++{
++	uint64_t v = *(volatile uint64_t *)addr;
++	__asm__ volatile("dsb ld" ::: "memory");
++	return v;
++}
++
++static inline void
++wr64(vm_offset_t addr, uint64_t val)
++{
++	__asm__ volatile("dsb st" ::: "memory");
++	*(volatile uint64_t *)addr = val;
++}
++
++static bool
++agx_mbox_send(uint8_t ep, uint64_t msg0)
++{
++	for (int i = 0; i < 10000; i++) {
++		if ((rd(g_agx.reg0_va + AKF_A2I_CTRL) & AKF_MBOX_FULL) == 0) {
++			/* AppleA7IOPV4::writeMessage uses 128-bit stp to +0x8800 */
++			wr64(g_agx.reg0_va + AKF_A2I_MSG0, msg0);
++			wr64(g_agx.reg0_va + AKF_A2I_MSG1, (uint64_t)ep);
++			__asm__ volatile("dsb sy" ::: "memory");
++			return true;
++		}
++		delay(10);
++	}
++	say("apple_agx: mbox TX timeout (a2i=0x%08x)\n", rd(g_agx.reg0_va + AKF_A2I_CTRL));
++	return false;
++}
++
++static bool
++agx_mbox_recv(uint8_t *ep_out, uint64_t *msg0_out)
++{
++	uint32_t c_alt = rd(g_agx.reg0_va + AKF_I2A_CTRL_ALT);
++	uint32_t c_main = rd(g_agx.reg0_va + AKF_I2A_CTRL);
++	if ((c_alt & AKF_MBOX_EMPTY) != 0 && (c_main & AKF_MBOX_EMPTY) != 0) {
++		return false;
++	}
++	uint64_t m0 = rd64(g_agx.reg0_va + AKF_I2A_MSG0);
++	uint64_t m1 = rd64(g_agx.reg0_va + AKF_I2A_MSG1);
++	*msg0_out = m0;
++	*ep_out = (uint8_t)(m1 & 0xffu);
++	return true;
++}
++
++static bool
++agx_name_interesting(const char *s)
++{
++	static const char * const kws[] = {
++		"sgx", "gfx", "agx", "gpu", "pmp"
++	};
++	for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++) {
++		if (strnstr(s, kws[i], 64) != NULL) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++agx_walk_dt(DTEntry node, const char *prefix, int depth)
++{
++	OpaqueDTEntryIterator iter;
++	DTEntry child = NULL;
++
++	if (depth > 4 || SecureDTInitEntryIterator(node, &iter) != kSuccess) {
++		return;
++	}
++	while (SecureDTIterateEntries(&iter, &child) == kSuccess) {
++		void const *prop = NULL;
++		unsigned int psz = 0;
++		char name[48] = { 0 };
++		char compat[64] = { 0 };
++		char path[160];
++
++		if (SecureDTGetProperty(child, "name", &prop, &psz) == kSuccess && prop && psz > 0) {
++			size_t n = psz < sizeof(name) - 1 ? psz : sizeof(name) - 1;
++			memcpy(name, prop, n);
++			name[n] = '\0';
++		}
++		if (SecureDTGetProperty(child, "compatible", &prop, &psz) == kSuccess && prop && psz > 0) {
++			size_t n = psz < sizeof(compat) - 1 ? psz : sizeof(compat) - 1;
++			for (size_t i = 0; i < n; i++) {
++				char c = ((const char *)prop)[i];
++				compat[i] = (c == '\0' && i + 1 < n) ? ',' : c;
++			}
++			compat[n] = '\0';
++		}
++		snprintf(path, sizeof(path), "%s/%s", prefix, name);
++		if (agx_name_interesting(name) || agx_name_interesting(compat)) {
++			uint32_t cg[4] = { 0 };
++			unsigned int ncg = 0;
++			if (SecureDTGetProperty(child, "clock-gates", &prop, &psz) == kSuccess && prop && psz >= 4u) {
++				ncg = psz / 4u;
++				if (ncg > 4u) ncg = 4u;
++				memcpy(cg, prop, ncg * 4u);
++			}
++			uint32_t pg[4] = { 0 };
++			unsigned int npg = 0;
++			if (SecureDTGetProperty(child, "power-gates", &prop, &psz) == kSuccess && prop && psz >= 4u) {
++				npg = psz / 4u;
++				if (npg > 4u) npg = 4u;
++				memcpy(pg, prop, npg * 4u);
++			}
++			say("apple_agx: DT %s compat='%s' cg=[0x%x,0x%x] pg=[0x%x,0x%x]\n",
++			    path, compat, cg[0], cg[1], pg[0], pg[1]);
++
++			if (SecureDTGetProperty(child, "reg", &prop, &psz) == kSuccess && prop && psz >= 16u) {
++				const uint64_t *r = (const uint64_t *)prop;
++				unsigned int npairs = psz / 16u;
++				if (npairs > 8u) npairs = 8u;
++				for (unsigned int i = 0; i < npairs; i++) {
++					say("apple_agx:   reg[%u] = 0x%llx (size 0x%llx)\n",
++					    i, (unsigned long long)r[i * 2u], (unsigned long long)r[i * 2u + 1u]);
++				}
++			}
++			if (SecureDTGetProperty(child, "interrupts", &prop, &psz) == kSuccess && prop && psz >= 4u) {
++				const uint32_t *irqs = (const uint32_t *)prop;
++				unsigned int nirqs = psz / 4u;
++				if (nirqs > 6u) nirqs = 6u;
++				char ibuf[80];
++				size_t pos = 0;
++				ibuf[0] = '\0';
++				for (unsigned int i = 0; i < nirqs; i++) {
++					int w = snprintf(ibuf + pos, sizeof(ibuf) - pos, "%s%u",
++					    i ? "," : "", irqs[i]);
++					if (w > 0 && pos + (size_t)w < sizeof(ibuf)) {
++						pos += (size_t)w;
++					}
++				}
++				say("apple_agx:   irqs=[%s]\n", ibuf);
++			}
++		}
++		agx_walk_dt(child, path, depth + 1);
++	}
++}
++
++static void
++agx_run_rtkit_handshake(void)
++{
++	int rx_count = 0;
++	bool hello_done = false;
++	bool epmap_done = false;
++	bool pwr_sent = false;
++	bool pwr_acked = false;
++
++	say("apple_agx: Step 3c — polling gfx-kf RTKit mailbox (up to 5s)...\n");
++
++	for (int tick = 0; tick < 500; tick++) {
++		uint8_t ep = 0;
++		uint64_t msg0 = 0;
++
++		while (agx_mbox_recv(&ep, &msg0)) {
++			rx_count++;
++			uint32_t type = (uint32_t)((msg0 >> 52) & 0xffu);
++			say("apple_agx: RX[%d] ep=%u type=%u msg=0x%016llx\n",
++			    rx_count, ep, type, (unsigned long long)msg0);
++
++			if (ep == RTKIT_EP_MGMT) {
++				if (type == RTKIT_MGMT_HELLO) {
++					uint32_t min_ver = (uint32_t)(msg0 & 0xffffu);
++					uint32_t max_ver = (uint32_t)((msg0 >> 16) & 0xffffu);
++					uint32_t reply_ver = max_ver;
++					if (reply_ver > 12u) reply_ver = 12u;
++					if (reply_ver < min_ver) reply_ver = min_ver;
++					say("apple_agx: RTKit HELLO min=%u max=%u -> replying ver=%u\n",
++					    min_ver, max_ver, reply_ver);
++					uint64_t reply = ((uint64_t)RTKIT_MGMT_HELLO_REPLY << 52) |
++					    ((uint64_t)reply_ver << 16) | (uint64_t)reply_ver;
++					agx_mbox_send(RTKIT_EP_MGMT, reply);
++					hello_done = true;
++				} else if (type == RTKIT_MGMT_EPMAP) {
++					uint32_t base = (uint32_t)((msg0 >> 32) & 0xffu);
++					uint32_t done = (uint32_t)((msg0 >> 51) & 0x1u);
++					uint32_t bmap = (uint32_t)(msg0 & 0xffffffffu);
++					if (base < 8u) {
++						g_agx.ep_bitmap[base / 2u] |=
++						    ((uint64_t)bmap << ((base & 1u) * 32u));
++					}
++					say("apple_agx: RTKit EPMAP base=%u done=%u bitmap=0x%08x\n",
++					    base, done, bmap);
++					uint64_t reply = ((uint64_t)RTKIT_MGMT_EPMAP_REPLY << 52) |
++					    ((uint64_t)base << 32) |
++					    (done ? (1ULL << 51) : 1ULL);
++					agx_mbox_send(RTKIT_EP_MGMT, reply);
++					if (done && !epmap_done) {
++						epmap_done = true;
++						say("apple_agx: RTKit EPMAP complete: [0]=0x%016llx [1]=0x%016llx\n",
++						    (unsigned long long)g_agx.ep_bitmap[0],
++						    (unsigned long long)g_agx.ep_bitmap[1]);
++						/* Start all advertised endpoints (ep 1..63, incl. AGX ep 32/33) */
++						for (uint32_t sep = 1; sep < 64; sep++) {
++							if (g_agx.ep_bitmap[0] & (1ULL << sep)) {
++								uint64_t start_msg =
++								    ((uint64_t)RTKIT_MGMT_STARTEP << 52) |
++								    ((uint64_t)sep << 32) | (1ULL << 1);
++								say("apple_agx: RTKit STARTEP ep=%u\n", sep);
++								agx_mbox_send(RTKIT_EP_MGMT, start_msg);
++							}
++						}
++						/* Request IOP power state ON (0x220) */
++						uint64_t pwr_msg = ((uint64_t)RTKIT_MGMT_SET_IOP_PWR << 52) |
++						    (uint64_t)RTKIT_PWR_STATE_ON;
++						say("apple_agx: RTKit SET_IOP_PWR(0x%x)\n", RTKIT_PWR_STATE_ON);
++						agx_mbox_send(RTKIT_EP_MGMT, pwr_msg);
++						pwr_sent = true;
++					}
++				} else if (type == RTKIT_MGMT_SET_IOP_PWR_ACK) {
++					say("apple_agx: RTKit IOP POWER ON ACK! (state=0x%llx)\n",
++					    (unsigned long long)(msg0 & 0xffffu));
++					pwr_acked = true;
++					/* Also notify AP power state ON (0x220) */
++					uint64_t ap_pwr = ((uint64_t)RTKIT_MGMT_SET_AP_PWR << 52) |
++					    (uint64_t)RTKIT_PWR_STATE_ON;
++					say("apple_agx: RTKit SET_AP_PWR(0x%x)\n", RTKIT_PWR_STATE_ON);
++					agx_mbox_send(RTKIT_EP_MGMT, ap_pwr);
++				} else if (type == RTKIT_MGMT_SET_AP_PWR_ACK) {
++					say("apple_agx: RTKit AP POWER ON ACK! (state=0x%llx)\n",
++					    (unsigned long long)(msg0 & 0xffffu));
++				}
++			} else if (ep == RTKIT_EP_CRASHLOG && type == 1u) {
++				/* RTKIT_BUFFER_REQUEST: allocate contiguous buffer and reply with PA */
++				uint32_t npages = (uint32_t)((msg0 >> 44) & 0xffu);
++				uint64_t req_iova = msg0 & 0xfffffffffffULL;
++				if (npages == 0) npages = 1;
++				size_t bytes = (size_t)npages * 16384u;
++				vm_offset_t cva = 0;
++				uint64_t cpa = req_iova;
++				if (req_iova == 0 && bytes <= 1024u * 1024u &&
++				    kmem_alloc_contig(kernel_map, &cva, bytes, PAGE_MASK, 0, 0,
++				    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++					FlushPoC_DcacheRegion(cva, bytes);
++					cpa = (uint64_t)kvtophys(cva);
++				}
++				say("apple_agx: CRASHLOG BUF_REQ npages=%u req_iova=0x%llx -> pa=0x%llx\n",
++				    npages, (unsigned long long)req_iova, (unsigned long long)cpa);
++				uint64_t breply = (1ULL << 52) | ((uint64_t)npages << 44) |
++				    (cpa & 0xfffffffffffULL);
++				agx_mbox_send(RTKIT_EP_CRASHLOG, breply);
++			}
++		}
++
++		if (pwr_acked && tick > 150) {
++			break;
++		}
++		sleep_ms(10);
++	}
++
++	say("apple_agx: Step 3c summary: rx=%d hello=%d epmap=%d pwr_sent=%d pwr_acked=%d a2i=0x%08x i2a=0x%08x alt=0x%08x\n",
++	    rx_count, hello_done, epmap_done, pwr_sent, pwr_acked,
++	    rd(g_agx.reg0_va + AKF_A2I_CTRL),
++	    rd(g_agx.reg0_va + AKF_I2A_CTRL),
++	    rd(g_agx.reg0_va + AKF_I2A_CTRL_ALT));
++}
++
++static void
++apple_agx_thread(void *arg, wait_result_t wr_res)
++{
++#pragma unused(arg, wr_res)
++	uint64_t soc_base = (uint64_t)pe_arm_get_soc_base_phys();
++	DTEntry arm_io = NULL;
++
++	thread_set_thread_name(current_thread(), "hakios_apple_agx");
++	sleep_ms(3500);
++
++	say("apple_agx: Step 1 — T8015 AGX G10P bring-up (steps=%d)\n", g_agx.steps);
++
++	hakios_apple_pmgr_dump_gfx();
++
++	if (SecureDTLookupEntry(NULL, "/arm-io", &arm_io) == kSuccess && arm_io != NULL) {
++		agx_walk_dt(arm_io, "/arm-io", 0);
++	}
++
++	if (g_agx.steps < 2) {
++		say("apple_agx: Step 1 complete\n");
++		thread_terminate(current_thread());
++		return;
++	}
++
++	/* Step 2a: Power ON GFX PMGR domain (0x7c) */
++	say("apple_agx: Step 2a — enabling PMGR GFX (0x7c)\n");
++	int r0 = hakios_apple_pmgr_enable_id(0x7cu);
++	say("apple_agx: pmgr_enable(0x7c GFX) rc=%d\n", r0);
++	sleep_ms(1000);
++	if (r0 != 0) {
++		say("apple_agx: GFX power-on failed, stopping safely\n");
++		thread_terminate(current_thread());
++		return;
++	}
++
++	/* Map gfx-kf reg0 (AKF wrapper + mailbox) and reg1 (AGX wrapper) */
++	g_agx.reg0_va = ml_io_map((vm_offset_t)(soc_base + T8015_GFX_KF_REG0_OFF),
++	    T8015_GFX_KF_REG0_SZ);
++	g_agx.reg1_va = ml_io_map((vm_offset_t)(soc_base + T8015_GFX_KF_REG1_OFF),
++	    T8015_GFX_KF_REG1_SZ);
++	if (g_agx.reg0_va == 0 || g_agx.reg1_va == 0) {
++		say("apple_agx: ml_io_map failed (reg0=%#lx reg1=%#lx)\n",
++		    (unsigned long)g_agx.reg0_va, (unsigned long)g_agx.reg1_va);
++		thread_terminate(current_thread());
++		return;
++	}
++
++	uint32_t a2i = rd(g_agx.reg0_va + AKF_A2I_CTRL);
++	uint32_t i2a = rd(g_agx.reg0_va + AKF_I2A_CTRL);
++	say("apple_agx: Step 2b — gfx-kf mbox: a2i=0x%08x i2a=0x%08x\n", a2i, i2a);
++
++	if (g_agx.steps < 3) {
++		say("apple_agx: Step 2 complete\n");
++		thread_terminate(current_thread());
++		return;
++	}
++
++	/* Step 3a: Load G10P ARM32 RTKit firmware from flashboot RAM disk */
++	uint64_t fw_size = 0;
++	const uint8_t *fw = hakios_image_file("hakios/fw", "d221_agx.bin", &fw_size, NULL);
++	if (fw == NULL || fw_size == 0 || fw_size > G10P_FW_RUNTIME_SIZE) {
++		say("apple_agx: Step 3a — /hakios/fw/d221_agx.bin missing or bad size (%llu)\n",
++		    (unsigned long long)fw_size);
++		thread_terminate(current_thread());
++		return;
++	}
++	say("apple_agx: Step 3a — loaded d221_agx.bin (%llu bytes, first32=0x%08x)\n",
++	    (unsigned long long)fw_size, *(const uint32_t *)fw);
++
++	/* Allocate physically contiguous runtime buffer (0x90000 >= 0x8f000) */
++	if (kmem_alloc_contig(kernel_map, &g_agx.fw_va, G10P_FW_ALLOC_SIZE, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		say("apple_agx: Step 3a — kmem_alloc_contig(0x%x) failed\n", G10P_FW_ALLOC_SIZE);
++		thread_terminate(current_thread());
++		return;
++	}
++	memcpy((void *)g_agx.fw_va, fw, (size_t)fw_size);
++	FlushPoC_DcacheRegion(g_agx.fw_va, G10P_FW_ALLOC_SIZE);
++	__asm__ volatile("dsb sy" ::: "memory");
++	g_agx.fw_pa = (uint64_t)kvtophys(g_agx.fw_va);
++	say("apple_agx: Step 3a — FW DMA buf va=%#lx pa=0x%llx runtime_sz=0x%x\n",
++	    (unsigned long)g_agx.fw_va, (unsigned long long)g_agx.fw_pa, G10P_FW_RUNTIME_SIZE);
++	sleep_ms(1000);
++
++	/* Step 3b: AppleA7IOPV4GFX::_mapFirmware(0, pa, 0x8f000) + timer sync + CPU start */
++	say("apple_agx: Step 3b — programming AGX+AKF firmware remap & starting gfx-kf ARM32 CPU\n");
++	sleep_ms(500);
++
++	/* 1) AGX wrapper remap (reg1 = 0x204d00000 + 0x200c..0x2020) */
++	wr(g_agx.reg1_va + AGX_WRAP_REMAP_IOVA_LO, 0u);
++	wr(g_agx.reg1_va + AGX_WRAP_REMAP_IOVA_HI, 0u);
++	wr(g_agx.reg1_va + AGX_WRAP_REMAP_SIZE_LO, G10P_FW_RUNTIME_SIZE & 0xfffff000u);
++	wr(g_agx.reg1_va + AGX_WRAP_REMAP_SIZE_HI, 0u);
++	wr(g_agx.reg1_va + AGX_WRAP_REMAP_PA_LO, (uint32_t)(g_agx.fw_pa & 0xffffffffu));
++	wr(g_agx.reg1_va + AGX_WRAP_REMAP_PA_HI, (uint32_t)(g_agx.fw_pa >> 32));
++
++	/* 2) AKF wrapper remap (reg0 = 0x204d20000 + 0x08..0x38) */
++	wr(g_agx.reg0_va + AKF_REMAP_IOVA_LO, 0u);
++	wr(g_agx.reg0_va + AKF_REMAP_IOVA_HI, 0u);
++	wr(g_agx.reg0_va + AKF_REMAP_SIZE_LO, G10P_FW_RUNTIME_SIZE & 0xfffff000u);
++	wr(g_agx.reg0_va + AKF_REMAP_SIZE_HI, 0u);
++	wr(g_agx.reg0_va + AKF_REMAP_PA_LO, (uint32_t)(g_agx.fw_pa & 0xffffffffu));
++	wr(g_agx.reg0_va + AKF_REMAP_PA_HI, (uint32_t)(g_agx.fw_pa >> 32));
++	wr(g_agx.reg0_va + AKF_REMAP_ENABLE, 1u);
++
++	/* 3) Enable I2A outbox */
++	uint32_t i2a_ctrl = rd(g_agx.reg0_va + AKF_I2A_CTRL);
++	wr(g_agx.reg0_va + AKF_I2A_CTRL, i2a_ctrl | AKF_MBOX_ENABLE);
++
++	/* 4) Sync AKF timer with mach_absolute_time() */
++	uint32_t tctrl = rd(g_agx.reg0_va + AKF_TIMER_CTRL);
++	wr(g_agx.reg0_va + AKF_TIMER_CTRL, tctrl & ~2u);
++	uint64_t now = mach_absolute_time();
++	wr(g_agx.reg0_va + AKF_TIME_LO, (uint32_t)(now & 0xffffffffu));
++	wr(g_agx.reg0_va + AKF_TIME_HI, (uint32_t)(now >> 32));
++	wr(g_agx.reg0_va + AKF_TIMER_CTRL, tctrl | 2u);
++
++	/* 5) AppleA7IOPV4GFX::setCPURunning(true): set bit 0 of reg1[0x2048] */
++	uint32_t cpu_ctrl = rd(g_agx.reg1_va + AGX_WRAP_CPU_CTRL);
++	say("apple_agx: Step 3b — reg1[0x2048] before=0x%08x -> setting bit 0!\n", cpu_ctrl);
++	wr(g_agx.reg1_va + AGX_WRAP_CPU_CTRL, (cpu_ctrl & ~1u) | 1u);
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	/* Step 3c: Poll mailbox & execute RTKit handshake */
++	agx_run_rtkit_handshake();
++
++	say("apple_agx: Step 3 complete\n");
++	thread_terminate(current_thread());
++}
++
++void
++hakios_apple_agx_init(void)
++{
++	const struct hakios_board *board = hakios_board();
++	thread_t th = THREAD_NULL;
++
++	if (board == NULL || strcmp(board->name, "apple-d221") != 0) {
++		return;
++	}
++	g_agx.mode = 1;
++	g_agx.steps = 3;
++	PE_parse_boot_argn("apple_agx", &g_agx.mode, sizeof(g_agx.mode));
++	PE_parse_boot_argn("apple_agx_steps", &g_agx.steps, sizeof(g_agx.steps));
++	if (g_agx.mode == 0 || g_agx.steps == 0) {
++		return;
++	}
++	if (kernel_thread_start(apple_agx_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
 diff --git a/bsd/dev/board/apple_smc.c b/bsd/dev/board/apple_smc.c
 new file mode 100644
-index 0000000..415ba17
+index 0000000..b2c12ce
 --- /dev/null
 +++ b/bsd/dev/board/apple_smc.c
 @@ -0,0 +1,592 @@
@@ -536,33 +1060,33 @@ index 0000000..415ba17
 +	}
 +
 +	/* Verified on live iPhone X (D221AP / T8015):
-+	 *   gpio[59] (active-low): Volume Up
-+	 *   gpio[58] (active-low): Volume Down
-+	 *   d2422[0x1076]: read-only active-low button status (0x0f when idle)
++	 *   gpio[58] (active-low, d2422[0x1076] bit 1): Side / Power / Lock button
++	 *   gpio[59] (active-low, d2422[0x1076] bit 0): Volume Down
++	 *   d2422[0x1076] bit 2 (0x04, active-low):     Volume Up
 +	 */
-+	bool vup_down  = ((rd(gpio_va + 59u * 4u) & 1u) == 0u);
-+	bool vdn_down  = ((rd(gpio_va + 58u * 4u) & 1u) == 0u);
++	bool lock_down = ((rd(gpio_va + 58u * 4u) & 1u) == 0u);
++	bool vdn_down  = ((rd(gpio_va + 59u * 4u) & 1u) == 0u);
 +	uint8_t prev_ev = 0x0fu;
 +
 +	if (spmi_va != 0) {
 +		(void)apple_spmi_read(spmi_va, 0xfu, 0x1076u, &prev_ev, 1u);
 +	}
 +
-+	say("apple_smc: physical buttons active (Vol+=gpio[59], Vol-=gpio[58], d2422[0x1076]=0x%02x)\n",
++	say("apple_smc: physical buttons active (Lock=gpio[58], Vol+=d2422[0x1076].2, Vol-=gpio[59], ev=0x%02x)\n",
 +	    prev_ev);
 +
 +	for (;;) {
 +		sleep_ms(25);
 +
-+		bool cur_vup = ((rd(gpio_va + 59u * 4u) & 1u) == 0u);
-+		if (cur_vup != vup_down) {
-+			vup_down = cur_vup;
-+			hakios_touch_post(vup_down ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP,
-+			    HAKIOS_BUTTON_VOLUME_UP, 0, 0);
-+			say("apple_smc: VOL+ %s\n", vup_down ? "DOWN" : "UP");
++		bool cur_lock = ((rd(gpio_va + 58u * 4u) & 1u) == 0u);
++		if (cur_lock != lock_down) {
++			lock_down = cur_lock;
++			hakios_touch_post(lock_down ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP,
++			    HAKIOS_BUTTON_LOCK, 0, 0);
++			say("apple_smc: SIDE/LOCK %s\n", lock_down ? "DOWN" : "UP");
 +		}
 +
-+		bool cur_vdn = ((rd(gpio_va + 58u * 4u) & 1u) == 0u);
++		bool cur_vdn = ((rd(gpio_va + 59u * 4u) & 1u) == 0u);
 +		if (cur_vdn != vdn_down) {
 +			vdn_down = cur_vdn;
 +			hakios_touch_post(vdn_down ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP,
@@ -576,12 +1100,12 @@ index 0000000..415ba17
 +				uint8_t diff = ev ^ prev_ev;
 +				say("apple_smc: d2422[0x1076] 0x%02x -> 0x%02x (diff=0x%02x)\n",
 +				    prev_ev, ev, diff);
-+				/* Bits 2/3 active-low edge -> Side/Lock button */
-+				if (diff & 0x0cu) {
-+					bool lock_down = ((ev & 0x0cu) != 0x0cu);
-+					hakios_touch_post(lock_down ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP,
-+					    HAKIOS_BUTTON_LOCK, 0, 0);
-+					say("apple_smc: SIDE/LOCK %s\n", lock_down ? "DOWN" : "UP");
++				/* Bit 2 (0x04) active-low -> Volume Up */
++				if (diff & 0x04u) {
++					bool vup_down = ((ev & 0x04u) == 0u);
++					hakios_touch_post(vup_down ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP,
++					    HAKIOS_BUTTON_VOLUME_UP, 0, 0);
++					say("apple_smc: VOL+ %s\n", vup_down ? "DOWN" : "UP");
 +				}
 +				prev_ev = ev;
 +			}
@@ -2092,18 +2616,20 @@ index 0000000..6a6ccfd
 +
 +#endif /* _HAKIOS_APPLE_TOUCH_FW_H */
 diff --git a/bsd/dev/board/drivers.c b/bsd/dev/board/drivers.c
-index 4f13023..1465339 100644
+index 4f13023..adccf87 100644
 --- a/bsd/dev/board/drivers.c
 +++ b/bsd/dev/board/drivers.c
-@@ -164,6 +164,12 @@ hakios_drivers_init(void)
+@@ -164,6 +164,14 @@ hakios_drivers_init(void)
  		hakios_sparse_init();  /* /dev/rsp0: part of an image too big to hold */
  	}
  	hakios_ublk_init();  /* /dev/ublk0: USB bulk block device (root_apfs=ublk0) */
 +	{
 +		extern void hakios_apple_touch_init(void);
 +		extern void hakios_apple_smc_init(void);
++		extern void hakios_apple_agx_init(void);
 +		hakios_apple_touch_init();  /* Apple T8015 D221AP SPI multitouch */
-+		hakios_apple_smc_init();    /* Apple T8015 D221AP SMC RTKit (charger/battery/buttons) */
++		hakios_apple_smc_init();    /* Apple T8015 D221AP physical buttons / SPMI */
++		hakios_apple_agx_init();    /* Apple T8015 D221AP AGX G10P GPU */
 +	}
  #if APFS
  	if (CONFIG_APFS_CHECK) {
@@ -2123,10 +2649,10 @@ index f6edb05..a880812 100644
  				uint8_t b = (uint8_t)(v & 1u);
  				if (!gpio_snap_init) {
 diff --git a/osfmk/arm64/psci_smp.c b/osfmk/arm64/psci_smp.c
-index c5d7204..f8ba3de 100644
+index c5d7204..6f22479 100644
 --- a/osfmk/arm64/psci_smp.c
 +++ b/osfmk/arm64/psci_smp.c
-@@ -401,6 +401,37 @@ apple_pmgr_enable_name_exact(const char *target)
+@@ -401,6 +401,62 @@ apple_pmgr_enable_name_exact(const char *target)
  	}
  }
  
@@ -2156,6 +2682,31 @@ index c5d7204..f8ba3de 100644
 +			char line[128];
 +			snprintf(line, sizeof(line), "apple_smc: PMGR id=0x%04x name=%s pa=0x%llx val=0x%08x\n",
 +			    (unsigned)apple_pmgr_dev_id(dev), n, (unsigned long long)pa, val);
++			loader_log_line(line);
++		}
++	}
++}
++
++void hakios_apple_pmgr_dump_gfx(void);
++
++void
++hakios_apple_pmgr_dump_gfx(void)
++{
++	for (uint32_t i = 0; i < apple_pmgr_dev_count; i++) {
++		const struct apple_pmgr_device *dev = &apple_pmgr_devs[i];
++		char n[17];
++		memcpy(n, dev->name, 16);
++		n[16] = '\0';
++		if (strnstr(n, "GFX", 16) || strnstr(n, "SGX", 16) ||
++		    strnstr(n, "GPU", 16) || strnstr(n, "PMP", 16)) {
++			uint64_t pa = 0;
++			vm_offset_t va = apple_pmgr_dev_va(dev, &pa);
++			uint32_t val = (va != 0) ? *(volatile uint32_t *)va : 0xdeadbeefu;
++			char line[144];
++			snprintf(line, sizeof(line),
++			    "apple_agx: PMGR id=0x%04x name=%s pa=0x%llx val=0x%08x\n",
++			    (unsigned)apple_pmgr_dev_id(dev), n,
++			    (unsigned long long)pa, val);
 +			loader_log_line(line);
 +		}
 +	}
