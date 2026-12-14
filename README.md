@@ -14,9 +14,10 @@ Booting HakiOS XNU (`xnu-12377-hakios`) and real Darwin 27.2 (`24B119`) userspac
   - HBPP firmware upload (`C1R1FC0,2`) + HIDSPI `grape` wake sequence (`0x9d` / `0xbf` / `0xaf = 0x00`) compatible with both OEM `BCM15951` and aftermarket iPhone X screens.
   - Interrupt-gated (`aop-gpio[21]`) 2 MHz HIDSPI polling, dynamic `0xd9` sensor geometry (`6458 x 13977`), and live `0x43`/`0x44`/`0x45` multi-finger tracking streaming directly into `/dev/hakios-touch` (`hakios_touch_post()`).
 - **A11 CPU Performance**: All 6 cores (`4E + 2P`) enabled with thermally safe APSC DVFS P-states (`a11_ecpu_ps=4`, `a11_pcpu_ps=5`).
-- **Apple SPMI & Power/Button Bringup (`apple_smc.c`)**:
-  - Direct Apple `spmi,gen0` (`0x235180700`) communication with Dialog `pmu,d2422` (`SID 0xf`) and PA Semi I2C (`smc-i2c1` -> Tristar `0x1a`).
-  - Safe read-only GPIO/SPMI watcher (`aop-gpio`, `gpio`, `smc-gpio`, `d2422`) for mapping physical buttons.
+- **Physical Buttons (`apple_smc.c`)**:
+  - **Volume Up** (`gpio[59]`, active-low) and **Volume Down** (`gpio[58]`, active-low) via T8015 `/arm-io/gpio` (`0x233100000`).
+  - **Side / Lock button** via direct Apple `spmi,gen0` (`0x235180700`) reads from Dialog `pmu,d2422` (`SID 0xf`, reg `0x1076`).
+  - Streams hardware button press/release events directly into `/dev/hakios-touch` (`hakios_touch_post()`).
 - **Darwin 27 Userspace**:
   - `arm64e` `LDAPR*` instruction emulation on A11 (`osfmk/arm64/a64emu.c`).
   - Multi-entry `exec_swap` + restore-less boot task stubs (`fsck`, `seputil`, `init_data_protection`, `mount`, `tzinit`).
@@ -25,7 +26,6 @@ Booting HakiOS XNU (`xnu-12377-hakios`) and real Darwin 27.2 (`24B119`) userspac
   - `MiniIOMobileFramebuffer` (`depth=30`, `backlight=0`, `gpu=0`) reaching iOS 27 Lock Screen & Home Screen.
 
 ## Work in Progress
-- Physical side/volume buttons on `D221AP` (`/buttons` PMU/GPIO mapping).
 - USB charging current & battery gauge bringup (SMC / Tigris).
 - Hardware GPU acceleration (Apple A11 `AGX G10P`; currently software rendering on CPU).
 - Wi-Fi, audio, and backlight polish.
