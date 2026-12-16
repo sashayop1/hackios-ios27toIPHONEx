@@ -1,16 +1,31 @@
-# Large images & build artifacts (exceed GitHub 100 MB limit)
+# Proprietary Apple files, OS images, firmware blobs & extracted IPSW artifacts
+# (NEVER commit proprietary Apple files, firmware, plists, DeviceTrees, or disk images)
 ios27/system27-prune.apfs
+ios27/flashboot.apfs
 ios27/flashboot.apfs.bak
+ios27/root26-darwin.apfs
+ios27/BuildManifest.plist
+ios27/DeviceTree.bin
+ios27/var.skel
+ios27/jobs26/
+ios27/jobsrc/
+ios27/flashboot-tree/
+ios27/root26-darwin-tree/
+ios27/obj/
+ios27/mach.development.*
 ios27/dyld-strip/
 ios27/*.log
 ios27/touch_cmd.txt
 ios27/ipsw/
 ios27/D221_Multitouch.im4p
-ios27/flashboot-tree/hakios/fw/
+*.apfs
+*.im4p
 *.ipsw
 *.dmg
 *.tar*
 *.zip
+*d221_agx.bin
+*d221_touch.bin
 
 # Nested git repositories / SDKs / toolchains / build outputs
 repo/

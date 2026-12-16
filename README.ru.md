@@ -33,12 +33,13 @@
 ## Структура репозитория
 - `auto_boot.py` — загрузчик PongoOS, USB UBLK-сервер, сбор логов в реальном времени и USB-инжектор касаний/кнопок (`ios27/touch_cmd.txt`).
 - `test_mod.c` / `hakios_helper.bin` — модуль-помощник PongoOS для загрузки ядра и подготовки DeviceTree.
-- `patches/` — git-патчи для `xnu-12377-hakios` (`xnu-12377-hakios.patch`), `repo` (`repo.patch`), `ublk.c` и DTS платы `apple-d221/`.
-- `ios27/` — `flashboot-tree/`, `flashboot.apfs`, `mach.development.bcm2837`, `hakios_helper.bin`, `dt_probe.txt`. *(Проприетарные прошивки Apple исключены через `.gitignore`.)*
+- `patches/` — исходные git-патчи для `xnu-12377-hakios` (`xnu-12377-hakios.patch`), `repo` (`repo.patch`), `ublk.c` и DTS платы `apple-d221/`.
+- `LICENSE` и `NOTICE` — лицензии (MIT / APSL 2.0) и атрибуция сторонних компонентов.
+- *(Никакие проприетарные файлы Apple из IPSW, прошивки, DeviceTree, plist-файлы и образы дисков APFS в репозитории не хранятся — все они исключены через `.gitignore`.)*
 
 ## Использование
-1. Поместите подготовленный образ rootfs Darwin 27 в `ios27/system27-prune.apfs` (не включён в репозиторий из-за размера 4.3 ГБ).
-2. При необходимости извлеките таблицу прошивки тача D221 в `ios27/flashboot-tree/hakios/fw/d221_touch.bin` с помощью `repo/tools/extract_d221_touch_fw.py`.
+1. Соберите ядро XNU из `xnu-12377-hakios` с применённым патчем `patches/xnu-12377-hakios.patch` и поместите собранный бинарник в `ios27/mach.development.bcm2837`.
+2. Самостоятельно и законно подготовьте образы (`ios27/system27-prune.apfs`, `ios27/flashboot.apfs`) и прошивки (`d221_touch.bin`, `d221_agx.bin`) из официального ПО Apple для собственного устройства.
 3. Переведите iPhone X (`D221AP`) в режим **DFU**.
 4. Запустите:
    ```bash
@@ -49,6 +50,16 @@
    - `tap 32768 32768`
    - `volup` / `voldown` / `lock`
 
+## Юридическая информация и лицензии
+- **Только в образовательных и исследовательских целях**: это независимый некоммерческий проект по исследованию ОС и совместимости. Используйте его **только на принадлежащем вам устройстве**.
+- **Отсутствие проприетарного ПО Apple**: репозиторий содержит **только оригинальный исходный код, скрипты и текстовые патчи**. Здесь **не распространяются** и не хранятся проприетарные файлы Apple IPSW, прошивки, DeviceTree, launchd plist-файлы, kernelcache или образы дисков APFS.
+- **Отсутствие аффилированности / Товарные знаки**: проект **не связан с Apple Inc., не одобрен и не спонсируется Apple Inc.** *Apple*, *iPhone*, *iOS*, *Darwin*, *XNU*, *APFS* и *Metal* являются товарными знаками Apple Inc.
+- **Отказ от гарантий**: код предоставляется **«КАК ЕСТЬ» (AS IS)** без каких-либо гарантий. Вы используете его на свой страх и риск.
+- **Лицензии**:
+  - Оригинальный код и скрипты: **MIT License** (см. [`LICENSE`](LICENSE)).
+  - Патчи к ядру XNU (`patches/xnu-12377-hakios.patch`, `patches/ublk.c`): **Apple Public Source License (APSL) 2.0**.
+  - Полный список лицензий и сторонних компонентов: см. [`NOTICE`](NOTICE).
+
 ## Авторы и разработчики
 - **[@sashayop1](https://github.com/sashayop1) / [@kentexno](https://github.com/kentexno)** — автор, тестирование на железе и мейнтейнер
-- **Antigravity (Google DeepMind / Gemini)** — автор / AI-разработчик (портирование ядра XNU, драйверы `apple_touch.c` / `apple_smc.c`, реверс-инжиниринг и автоматизация)
+- **Antigravity (Google DeepMind / Gemini)** — автор / AI-разработчик (портирование ядра XNU, драйверы `apple_touch.c` / `apple_smc.c` / `apple_agx.c`, реверс-инжиниринг и автоматизация)

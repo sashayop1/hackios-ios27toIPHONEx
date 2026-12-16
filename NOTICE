@@ -1,0 +1,43 @@
+THIRD-PARTY LICENSES AND LEGAL NOTICES
+======================================
+
+This repository is an independent, non-commercial, educational and operating
+system / security research project. It contains original source code, build
+automation, and source-level patches only.
+
+NO PROPRIETARY APPLE SOFTWARE OR FIRMWARE IS DISTRIBUTED IN THIS REPOSITORY.
+All Apple IPSW files, OS images, DeviceTree blobs, launchd plist files,
+kernelcaches, firmware binaries (e.g., multitouch, GPU, SEP, AOP), and dyld
+shared caches are strictly excluded and must be obtained and extracted legally
+by the user from official Apple software for devices they own.
+
+Component Licenses
+------------------
+
+1. Original scripts, tools, drivers, and documentation in this repository
+   (e.g., `auto_boot.py`, `test_mod.c`, `patches/apple-d221/*`, original driver
+   code written for this project):
+   - License: MIT License (see `LICENSE`)
+
+2. XNU Kernel Patches (`patches/xnu-12377-hakios.patch`, `patches/ublk.c`)
+   - Derivative work / patches against Apple XNU (`xnu-12377-hakios`), which is
+     licensed under the Apple Public Source License (APSL) Version 2.0.
+   - License: Apple Public Source License (APSL) 2.0
+     https://opensource.apple.com/license/apsl
+
+3. `pongoterm.c`
+   - From pongoOS (https://checkra.in)
+   - Copyright (C) 2019-2021 checkra1n team
+   - License: MIT License
+
+4. HakiOS Patches (`patches/repo.patch`)
+   - Source-level patches for the upstream HakiOS project, subject to the
+     upstream project's license terms.
+
+Trademarks & Non-Affiliation
+----------------------------
+Apple, iPhone, iOS, Darwin, XNU, APFS, and Metal are trademarks or registered
+trademarks of Apple Inc., registered in the U.S. and other countries.
+
+This project is NOT affiliated with, endorsed by, sponsored by, or officially
+connected with Apple Inc. in any way.

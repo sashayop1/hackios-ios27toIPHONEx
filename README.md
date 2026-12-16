@@ -33,12 +33,13 @@ Booting HakiOS XNU (`xnu-12377-hakios`) and real Darwin 27.2 (`24B119`) userspac
 ## Contents
 - `auto_boot.py` — PongoOS loader, USB UBLK server, live log drain, and USB touch/button injector (`ios27/touch_cmd.txt`).
 - `test_mod.c` / `hakios_helper.bin` — PongoOS helper module for kernel loading and DT setup.
-- `patches/` — Git diffs against `xnu-12377-hakios` (`xnu-12377-hakios.patch`), `repo` (`repo.patch`), `ublk.c`, and `apple-d221/` board DTS.
-- `ios27/` — `flashboot-tree/`, `flashboot.apfs`, `mach.development.bcm2837`, `hakios_helper.bin`, `dt_probe.txt`. *(Proprietary Apple firmware blobs are excluded via `.gitignore`.)*
+- `patches/` — Source-level git diffs against `xnu-12377-hakios` (`xnu-12377-hakios.patch`), `repo` (`repo.patch`), `ublk.c`, and `apple-d221/` board DTS.
+- `LICENSE` & `NOTICE` — Licensing information (MIT / APSL 2.0) and third-party attributions.
+- *(No proprietary Apple IPSW files, firmware blobs, DeviceTrees, plists, or APFS disk images are included in this repository — all such artifacts are excluded via `.gitignore`.)*
 
 ## Usage
-1. Place the pruned Darwin 27 rootfs image at `ios27/system27-prune.apfs` (not included due to 4.3 GB size).
-2. Extract the D221 multitouch firmware table (if needed) to `ios27/flashboot-tree/hakios/fw/d221_touch.bin` using `repo/tools/extract_d221_touch_fw.py`.
+1. Build the XNU kernel from `xnu-12377-hakios` with `patches/xnu-12377-hakios.patch` applied, and place the compiled kernel at `ios27/mach.development.bcm2837`.
+2. Legally obtain and prepare your own Darwin 27 rootfs image (`ios27/system27-prune.apfs`), `ios27/flashboot.apfs`, and firmware blobs (`d221_touch.bin`, `d221_agx.bin`) from official Apple software for your own device.
 3. Put iPhone X (`D221AP`) into DFU mode.
 4. Run:
    ```bash
@@ -49,6 +50,16 @@ Booting HakiOS XNU (`xnu-12377-hakios`) and real Darwin 27.2 (`24B119`) userspac
    - `tap 32768 32768`
    - `volup` / `voldown` / `lock`
 
+## Legal Disclaimer & Licensing
+- **Educational & Research Purpose Only**: This is an independent, non-commercial educational and operating system interoperability / security research project. Use it **only on hardware that you personally own**.
+- **No Proprietary Apple Software Included**: This repository contains **only original source code, build scripts, and source-level patches**. It does **not** host, distribute, or provide links to any proprietary Apple IPSW files, firmware images, DeviceTrees, launchd plists, kernelcaches, or APFS system images.
+- **No Affiliation / Trademarks**: This project is **not affiliated with, endorsed by, or sponsored by Apple Inc.** *Apple*, *iPhone*, *iOS*, *Darwin*, *XNU*, *APFS*, and *Metal* are trademarks or registered trademarks of Apple Inc.
+- **Warranty**: Provided **"AS IS"** without warranty of any kind. Modifying bootloaders or booting experimental kernels carries inherent risk to your device.
+- **Licenses**:
+  - Original code & scripts: **MIT License** (see [`LICENSE`](LICENSE)).
+  - XNU kernel patches (`patches/xnu-12377-hakios.patch`, `patches/ublk.c`): **Apple Public Source License (APSL) 2.0**.
+  - Third-party attributions & full license breakdown: see [`NOTICE`](NOTICE).
+
 ## Authors & Developers
 - **[@sashayop1](https://github.com/sashayop1) / [@kentexno](https://github.com/kentexno)** — Author, hardware testing & maintainer
-- **Antigravity (Google DeepMind / Gemini)** — Author / AI Co-Developer (XNU kernel porting, `apple_touch.c` / `apple_smc.c` drivers, reverse engineering & automation)
+- **Antigravity (Google DeepMind / Gemini)** — Author / AI Co-Developer (XNU kernel porting, `apple_touch.c` / `apple_smc.c` / `apple_agx.c` drivers, reverse engineering & automation)
