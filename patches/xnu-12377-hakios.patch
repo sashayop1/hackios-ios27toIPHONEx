@@ -178,10 +178,10 @@ index 1ebc7a6..06d129e 100644
  	if (!gpu_kept || !gpu_recover) {
 diff --git a/bsd/dev/board/apple_agx.c b/bsd/dev/board/apple_agx.c
 new file mode 100644
-index 0000000..2fa7ee5
+index 0000000..e42269f
 --- /dev/null
 +++ b/bsd/dev/board/apple_agx.c
-@@ -0,0 +1,1139 @@
+@@ -0,0 +1,1144 @@
 +/*
 + * Apple iPhone X (D221AP / T8015) AGX G10P GPU driver.
 + *
@@ -707,14 +707,11 @@ index 0000000..2fa7ee5
 +	memcpy(base + 0x0c000u + 244u, &hwB_fva, 4);
 +	memcpy(base + 0x0c000u + 252u, &hwA_fva, 4);
 +
-+	/* RegionA[+0] -> { dc_st, dc_rb } at regA_fva+0x100 (0x199ae..0x199b2), +0x10 = init_pa */
-+	uint32_t dc_hdr = regA_fva + 0x0100u;
++	/* RegionA[+0] = dc_st (rptr @+0x00, wptr @+0x10), RegionA[+4] = dc_rb (256 x 16B agx_mem_desc), +0x10 = init_pa */
 +	uint32_t dc_st  = regA_fva + 0x1000u;
 +	uint32_t dc_rb  = regA_fva + 0x2000u;
-+	memcpy(base + 0x08000u + 0x00u,  &dc_hdr, 4);
++	memcpy(base + 0x08000u + 0x00u,  &dc_st,  4);
 +	memcpy(base + 0x08000u + 0x04u,  &dc_rb,  4);
-+	memcpy(base + 0x08000u + 0x100u, &dc_st,  4);
-+	memcpy(base + 0x08000u + 0x104u, &dc_rb,  4);
 +	memcpy(base + 0x08000u + 0x10u,  &g_agx.init_pa, 8);
 +
 +	/* HwDataA + 1600 (0x640): G10P firmware copies 0x32000..0x32d58 into (PA + 0x110000)
@@ -793,8 +790,16 @@ index 0000000..2fa7ee5
 +	uint32_t fnd_after = rd(g_agx.reg1_va + 0x1000u);
 +	say("apple_agx: Step 5a — Fender reg1[0x1000] after=0x%08x\n", fnd_after);
 +
-+	/* Phase 2 Step 5b: ring DeviceControl doorbell (0x83..10) on ep=33 and check SGX TTBR0 programming! */
-+	say("apple_agx: Step 5b — ringing DeviceControl doorbell (0x0083000000000010) on ep=33\n");
++	/* Phase 2 Step 5b: enqueue 1 dynamic MAP descriptor into dc_rb[0] (fw_va=0x9302c000, 1 page -> gart_pa),
++	 * bump dc_st[+0x10] (wptr) = 1, ring DeviceControl doorbell (0x83..10) on ep=33, and verify dc_st[+0x00] (rptr) == 1! */
++	struct agx_mem_desc dc_map0 = { 0x9302c000u, (uint32_t)(gart_pa >> 12), 0u, 1u, 3u };
++	memcpy(base + 0x08000u + 0x2000u, &dc_map0, sizeof(dc_map0));
++	uint32_t dc_wptr = 1u;
++	memcpy(base + 0x08000u + 0x1010u, &dc_wptr, 4);
++	FlushPoC_DcacheRegion(g_agx.init_va + 0x08000u, 0x4000u);
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	say("apple_agx: Step 5b — dc_rb[0] MAP 0x9302c000 (wptr=1) + ringing DeviceControl doorbell on ep=33\n");
 +	agx_mbox_send(33u, 0x0083000000000010ULL);
 +
 +	for (int tick = 0; tick < 100; tick++) {
@@ -809,14 +814,14 @@ index 0000000..2fa7ee5
 +		sleep_ms(10);
 +	}
 +
-+	FlushPoC_DcacheRegion(g_agx.init_va + 0x08000u, 256u);
++	FlushPoC_DcacheRegion(g_agx.init_va + 0x08000u, 0x4000u);
 +	FlushPoC_DcacheRegion(g_agx.init_va + 0x18000u, 256u);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	const uint64_t *ra = (const uint64_t *)(base + 0x08000u);
++	const uint32_t *dc_st_p = (const uint32_t *)(base + 0x08000u + 0x1000u);
 +	const uint32_t *fs = (const uint32_t *)(base + 0x18000u);
-+	say("apple_agx: Step 5 — RegionA[0..3]: %016llx %016llx %016llx %016llx\n",
-+	    (unsigned long long)ra[0], (unsigned long long)ra[1],
-+	    (unsigned long long)ra[2], (unsigned long long)ra[3]);
++	say("apple_agx: Step 5 — dc_st rptr=%u wptr=%u (RegionA[0]=%016llx)\n",
++	    dc_st_p[0], dc_st_p[4], (unsigned long long)ra[0]);
 +	say("apple_agx: Step 5 — FwStatus[0..3]: %08x %08x %08x %08x (rx=%d)\n",
 +	    fs[0], fs[1], fs[2], fs[3], rx4);
 +	agx_dump_crashlog_ascii();
