@@ -25,9 +25,9 @@ echo "[1/4] Compiling Objective-C Metal plugin (HakiosMetalCA.m + ca_paths.c)...
   -I"$M/include" -I"$M/plugin" -c "$M/plugin/ca_paths.c" -o "$OBJ/ca_paths.o"
 
 echo "[2/4] Compiling hakios-metal C++ core..."
-for f in c_api.cpp command.cpp compute.cpp gpu.cpp iokit_transport.cpp link.cpp metallib.cpp pm4.cpp render.cpp texture.cpp; do
+for f in c_api.cpp command.cpp compute.cpp fake_gpu.cpp gpu.cpp iokit_transport.cpp link.cpp metallib.cpp pm4.cpp render.cpp texture.cpp; do
   "$CXX" -arch arm64e -isysroot "$SDK" -isystem "$CXXINC" -iframework "$MACFW" -I"$ROOT/sdk_fix" \
-    -O2 -std=c++17 -Wno-invalid-constexpr -mios-version-min=16.0 -I"$M/include" \
+    -DHAKIOS_METAL_IOKIT -O2 -std=c++17 -Wno-invalid-constexpr -mios-version-min=16.0 -I"$M/include" \
     -c "$M/src/$f" -o "$OBJ/${f%.cpp}.o"
 done
 
@@ -46,7 +46,7 @@ echo "[4/4] Linking, pacstripping, and ad-hoc signing $OUT..."
   -framework Metal -lobjc -Wl,-undefined,dynamic_lookup \
   -o "$OUT" \
   "$OBJ/HakiosMetalCA.o" "$OBJ/ca_paths.o" \
-  "$OBJ/c_api.o" "$OBJ/command.o" "$OBJ/compute.o" "$OBJ/gpu.o" "$OBJ/iokit_transport.o" \
+  "$OBJ/c_api.o" "$OBJ/command.o" "$OBJ/compute.o" "$OBJ/fake_gpu.o" "$OBJ/gpu.o" "$OBJ/iokit_transport.o" \
   "$OBJ/link.o" "$OBJ/metallib.o" "$OBJ/pm4.o" "$OBJ/render.o" "$OBJ/texture.o" "$OBJ/agx_compiler.o" \
   "$BLD/src/compiler/air/libair.a" \
   "$BLD/src/asahi/compiler/libasahi_compiler.a" \
