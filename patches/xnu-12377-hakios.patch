@@ -12,12 +12,176 @@ index 739089d..5bcf105 100644
  bsd/dev/board/cputop.c	standard
  bsd/dev/board/buttons.c	standard
  bsd/dev/board/rtc.c	standard
+diff --git a/bsd/dev/board/adreno.c b/bsd/dev/board/adreno.c
+index 1ebc7a6..06d129e 100644
+--- a/bsd/dev/board/adreno.c
++++ b/bsd/dev/board/adreno.c
+@@ -3391,6 +3391,24 @@ gpu_address_span(uint64_t size)
+ }
+ 
+ extern void HakiosGPUStart(void);
++extern bool apple_agx_gpu_ready(void);
++extern void apple_agx_gpu_stop(void);
++extern bool apple_agx_gpu_parameter(uint32_t which, uint64_t *value);
++extern uint64_t apple_agx_gpu_address(uint64_t size);
++extern void apple_agx_gpu_address_free(uint64_t address, uint64_t size);
++extern void apple_agx_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest,
++    unsigned *holes, unsigned *most, uint64_t *lost, uint32_t *refused);
++extern bool apple_agx_gpu_map(uint64_t address, uint64_t phys, bool read_only);
++extern void apple_agx_gpu_mapped(void);
++extern bool apple_agx_gpu_unmap(uint64_t address, uint64_t size);
++extern void apple_agx_gpu_to_memory(void *start, uint64_t size);
++extern uint32_t apple_agx_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
++extern bool apple_agx_gpu_done(uint32_t fence);
++extern uint32_t apple_agx_gpu_last(void);
++extern void apple_agx_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
++extern void apple_agx_gpu_ib(uint64_t ib[2]);
++extern void apple_agx_gpu_report(const char *why);
++extern bool apple_agx_gpu_recover(void);
+ extern void HakiosGPUStop(void);       /* takes the clients' lock, then calls hakios_gpu_stop() */
+ static void gpu_block_stop(void);
+ 
+@@ -3406,6 +3424,7 @@ static void gpu_block_stop(void);
+ void
+ hakios_gpu_stop(void)
+ {
++	if (apple_agx_gpu_ready()) { apple_agx_gpu_stop(); return; }
+ 	if (gpu_kept) {
+ 		uint32_t waited = 0;
+ 
+@@ -3440,7 +3459,7 @@ hakios_adreno_stop(void)
+ bool
+ hakios_gpu_ready(void)
+ {
+-	return gpu_kept;
++	return gpu_kept || apple_agx_gpu_ready();
+ }
+ 
+ /*
+@@ -3464,6 +3483,7 @@ hakios_adreno_core_mhz(void)
+ bool
+ hakios_gpu_parameter(uint32_t which, uint64_t *value)
+ {
++	if (apple_agx_gpu_ready()) { return apple_agx_gpu_parameter(which, value); }
+ 	if (gpu_profile == NULL) { return false; }
+ 	switch (which) {
+ 	case 0x01:                              /* GPU_ID: none, the chip ID says it */
+@@ -3523,6 +3543,7 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
+ uint64_t
+ hakios_gpu_address(uint64_t size)
+ {
++	if (apple_agx_gpu_ready()) { return apple_agx_gpu_address(size); }
+ 	/*
+ 	 * (a size of 0, or one within a granule of 2^64, made a span of 0: an address given and not taken from the free
+ 	 * list, given again to the next buffer, and its free later a hole of nothing that made the real one's look freed twice)
+@@ -3553,6 +3574,7 @@ hakios_gpu_address(uint64_t size)
+ void
+ hakios_gpu_address_free(uint64_t address, uint64_t size)
+ {
++	if (apple_agx_gpu_ready()) { apple_agx_gpu_address_free(address, size); return; }
+ 	unsigned at;
+ 
+ 	size = gpu_address_span(size);
+@@ -3604,6 +3626,7 @@ void
+ hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost,
+     uint32_t *refused)
+ {
++	if (apple_agx_gpu_ready()) { apple_agx_gpu_space(used, live, largest, holes, most, lost, refused); return; }
+ 	*largest = 0;
+ 	for (unsigned i = 0; i < gpu_free_count; i++) {
+ 		if (gpu_free[i].size > *largest) {
+@@ -3622,18 +3645,21 @@ hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *ho
+ bool
+ hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+ {
++	if (apple_agx_gpu_ready()) { return apple_agx_gpu_map(address, phys, read_only); }
+ 	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
+ }
+ 
+ void
+ hakios_gpu_mapped(void)
+ {
++	if (apple_agx_gpu_ready()) { apple_agx_gpu_mapped(); return; }
+ 	space_commit(&core_space);
+ }
+ 
+ bool
+ hakios_gpu_unmap(uint64_t address, uint64_t size)
+ {
++	if (apple_agx_gpu_ready()) { return apple_agx_gpu_unmap(address, size); }
+ 	uint32_t context = smmu_context(&core_space);
+ 
+ 	for (uint64_t offset = 0; offset < size; offset += 4096) {
+@@ -3661,6 +3687,7 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
+ void
+ hakios_gpu_to_memory(void *start, uint64_t size)
+ {
++	if (apple_agx_gpu_ready()) { apple_agx_gpu_to_memory(start, size); return; }
+ 	to_memory((vm_offset_t)start, size);
+ }
+ 
+@@ -3710,6 +3737,7 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_memory, CTLTYPE_STRING | CTLFLAG_RD | CT
+ bool
+ hakios_gpu_done(uint32_t fence)
+ {
++	if (apple_agx_gpu_ready()) { return apple_agx_gpu_done(fence); }
+ 	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+ 
+ 	to_memory((vm_offset_t)word, 4);
+@@ -3719,6 +3747,7 @@ hakios_gpu_done(uint32_t fence)
+ uint32_t
+ hakios_gpu_last(void)
+ {
++	if (apple_agx_gpu_ready()) { return apple_agx_gpu_last(); }
+ 	return gpu_fence;
+ }
+ 
+@@ -3777,6 +3806,7 @@ gpu_times(void)
+ void
+ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
+ {
++	if (apple_agx_gpu_ready()) { apple_agx_gpu_worked(microseconds, submissions, by); return; }
+ 	gpu_times();
+ 	*microseconds = gpu_ticks * 10 / 192;
+ 	*submissions = gpu_timed_count;
+@@ -3794,6 +3824,7 @@ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
+ uint32_t
+ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
+ {
++	if (apple_agx_gpu_ready()) { return apple_agx_gpu_submit(addresses, words, count); }
+ 	uint32_t wanted, room = 0;
+ 
+ 	if (count > RING_WORDS / 4) {
+@@ -3853,6 +3884,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
+ void
+ hakios_gpu_ib(uint64_t ib[2])
+ {
++	if (apple_agx_gpu_ready()) { apple_agx_gpu_ib(ib); return; }
+ 	ib[0] = rd(gpu.base + CP_IB1_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE) : 0;
+ 	ib[1] = rd(gpu.base + CP_IB2_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE) : 0;
+ }
+@@ -3861,6 +3893,7 @@ hakios_gpu_ib(uint64_t ib[2])
+ void
+ hakios_gpu_report(const char *why)
+ {
++	if (apple_agx_gpu_ready()) { apple_agx_gpu_report(why); return; }
+ 	uint32_t context = smmu_context(&core_space);
+ 
+ 	if (!gpu_kept) {
+@@ -3938,6 +3971,7 @@ hakios_gpu_report(const char *why)
+ bool
+ hakios_gpu_recover(void)
+ {
++	if (apple_agx_gpu_ready()) { return apple_agx_gpu_recover(); }
+ 	uint32_t fence_status;
+ 
+ 	if (!gpu_kept || !gpu_recover) {
 diff --git a/bsd/dev/board/apple_agx.c b/bsd/dev/board/apple_agx.c
 new file mode 100644
-index 0000000..56fa230
+index 0000000..2fa7ee5
 --- /dev/null
 +++ b/bsd/dev/board/apple_agx.c
-@@ -0,0 +1,786 @@
+@@ -0,0 +1,1139 @@
 +/*
 + * Apple iPhone X (D221AP / T8015) AGX G10P GPU driver.
 + *
@@ -27,6 +191,7 @@ index 0000000..56fa230
 + *   apple_agx_steps=2    power-on GFX PMGR domain (0x7c) & read-only gfx-kf mailbox snapshot
 + *   apple_agx_steps=3    load G10P ARM32 firmware (d221_agx.bin), start gfx-kf CPU, RTKit handshake
 + */
++#include <stdbool.h>
 +#include <kern/clock.h>
 +#include <kern/thread.h>
 +#include <libkern/libkern.h>
@@ -52,6 +217,7 @@ index 0000000..56fa230
 +
 +extern int hakios_apple_pmgr_enable_id(uint16_t id);
 +extern void hakios_apple_pmgr_dump_gfx(void);
++extern void HakiosGPUStart(void);
 +extern const uint8_t *hakios_image_file(const char *dir, const char *name,
 +    uint64_t *size, int *disk_out);
 +
@@ -119,6 +285,7 @@ index 0000000..56fa230
 +struct apple_agx_state {
 +	int mode;
 +	int steps;
++	bool gpu_ready;
 +	vm_offset_t reg0_va;
 +	vm_offset_t reg1_va;
 +	vm_offset_t fw_va;
@@ -127,6 +294,10 @@ index 0000000..56fa230
 +	size_t crash_sz;
 +	vm_offset_t init_va;
 +	uint64_t init_pa;
++	uint64_t gart_pa;
++	vm_offset_t gart_va;
++	uint32_t last_fence;
++	uint32_t done_fence;
 +	uint64_t ep_bitmap[4];
 +};
 +
@@ -562,6 +733,8 @@ index 0000000..56fa230
 +
 +	/* HwDataA + 24 (0x18): GART root page table PA (16KB aligned -> written by G10P 0x80be to SGX+0x10000!) */
 +	uint64_t gart_pa = g_agx.init_pa + 0x38000ULL;
++	g_agx.gart_pa = gart_pa;
++	g_agx.gart_va = g_agx.init_va + 0x38000u;
 +	memcpy(base + 0x10000u + 24u, &gart_pa, 8);
 +
 +	/* RegionC + 0x914c: pointer to 64-bit GPU context TTBR0 PA table (G10P 0x19abe -> SGX+0x17030/0x17038) */
@@ -647,6 +820,350 @@ index 0000000..56fa230
 +	say("apple_agx: Step 5 — FwStatus[0..3]: %08x %08x %08x %08x (rx=%d)\n",
 +	    fs[0], fs[1], fs[2], fs[3], rx4);
 +	agx_dump_crashlog_ascii();
++
++	if (rx4 == 0) {
++		g_agx.gpu_ready = true;
++		say("apple_agx: Phase 2 ready (0 crashes) — registering HakiosGPU service!\n");
++		HakiosGPUStart();
++	}
++}
++
++/* ============================================================================
++ * HakiosGPU (iokit/Kernel/BoardGPU.cpp) backend for Apple AGX G10P (T8015)
++ * ============================================================================ */
++
++#define AGX_VA_START    0x100000000ULL
++#define AGX_VA_SIZE     0x100000000ULL
++#define AGX_VA_GRANULE  16384ULL
++#define AGX_FREE_MAX    1024u
++
++struct agx_va_range {
++	uint64_t start;
++	uint64_t size;
++};
++
++static struct agx_va_range g_agx_free[AGX_FREE_MAX];
++static unsigned g_agx_free_count = 0;
++static bool g_agx_va_inited = false;
++static uint64_t g_agx_va_used = 0;
++static uint32_t g_agx_va_live = 0;
++static unsigned g_agx_va_holes = 1;
++static uint64_t g_agx_va_lost = 0;
++static uint32_t g_agx_va_refused = 0;
++
++/* 3-level 4KB-page ARM64/UAT page table rooted at g_agx.gart_va (L1[38:30] -> L2[29:21] -> L3[20:12]) */
++#define AGX_PT_ENTRIES  512u
++#define AGX_PT_BYTES    (AGX_PT_ENTRIES * sizeof(uint64_t))
++#define AGX_PTE_TABLE   0x3ULL
++#define AGX_PTE_PAGE    (0x3ULL | (1ULL << 10) | (3ULL << 8) | (0ULL << 2)) /* Valid|Page|AF|InnerSH|Attr0 */
++#define AGX_PTE_RO      (1ULL << 7)
++
++static vm_offset_t g_agx_l2_va[AGX_PT_ENTRIES];
++static vm_offset_t *g_agx_l3_va[AGX_PT_ENTRIES];
++
++static void
++agx_va_init_once(void)
++{
++	if (!g_agx_va_inited) {
++		g_agx_free[0].start = AGX_VA_START;
++		g_agx_free[0].size = AGX_VA_SIZE;
++		g_agx_free_count = 1;
++		g_agx_va_inited = true;
++	}
++}
++
++static uint64_t
++agx_va_span(uint64_t size)
++{
++	return (size + AGX_VA_GRANULE - 1ULL) & ~(AGX_VA_GRANULE - 1ULL);
++}
++
++static vm_offset_t
++agx_alloc_pt_page(uint64_t *pa_out)
++{
++	vm_offset_t va = 0;
++	if (kmem_alloc_contig(kernel_map, &va, 4096u, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return 0;
++	}
++	FlushPoC_DcacheRegion(va, 4096u);
++	*pa_out = (uint64_t)kvtophys(va);
++	return va;
++}
++
++bool
++apple_agx_gpu_ready(void)
++{
++	return g_agx.gpu_ready;
++}
++
++void
++apple_agx_gpu_stop(void)
++{
++	if (g_agx.gpu_ready) {
++		g_agx.gpu_ready = false;
++		say("apple_agx: gpu_stop called\n");
++	}
++}
++
++bool
++apple_agx_gpu_parameter(uint32_t which, uint64_t *value)
++{
++	switch (which) {
++	case 0x01: /* GPU_ID */
++	case 0x02: /* GMEM_SIZE */
++	case 0x06: /* GMEM_BASE */
++	case 0x08: /* PP_PGTABLE */
++	case 0x09: /* FAULTS */
++	case 0x0a: /* SUSPENDS */
++	case 0x10: /* HIGHEST_BANK_BIT */
++	case 0x11: /* RAYTRACING */
++	case 0x12: /* UBWC_SWIZZLE */
++	case 0x13: /* MACROTILE_MODE */
++		*value = 0;
++		return true;
++	case 0x03: /* CHIP_ID: Apple AGX G10P (T8015) */
++		*value = 0x10008015ULL;
++		return true;
++	case 0x04: /* MAX_FREQ: ~1.066 GHz */
++		*value = 1066000000ULL;
++		return true;
++	case 0x05: /* TIMESTAMP */
++		*value = mach_absolute_time();
++		return true;
++	case 0x07: /* PRIORITIES */
++		*value = 1;
++		return true;
++	case 0x0e: /* VA_START */
++		*value = AGX_VA_START;
++		return true;
++	case 0x0f: /* VA_SIZE */
++		*value = AGX_VA_SIZE;
++		return true;
++	default:
++		return false;
++	}
++}
++
++uint64_t
++apple_agx_gpu_address(uint64_t size)
++{
++	agx_va_init_once();
++	if (size == 0 || size > AGX_VA_SIZE) {
++		g_agx_va_refused++;
++		return 0;
++	}
++	size = agx_va_span(size);
++	for (unsigned i = 0; i < g_agx_free_count; i++) {
++		if (g_agx_free[i].size >= size) {
++			uint64_t addr = g_agx_free[i].start;
++			g_agx_free[i].start += size;
++			g_agx_free[i].size -= size;
++			if (g_agx_free[i].size == 0) {
++				memmove(&g_agx_free[i], &g_agx_free[i + 1],
++				    (g_agx_free_count - i - 1) * sizeof(g_agx_free[0]));
++				g_agx_free_count--;
++			}
++			g_agx_va_used += size;
++			g_agx_va_live++;
++			return addr;
++		}
++	}
++	g_agx_va_refused++;
++	return 0;
++}
++
++void
++apple_agx_gpu_address_free(uint64_t address, uint64_t size)
++{
++	if (address == 0 || size == 0) {
++		return;
++	}
++	size = agx_va_span(size);
++	if (g_agx_va_used >= size) {
++		g_agx_va_used -= size;
++	}
++	if (g_agx_va_live > 0) {
++		g_agx_va_live--;
++	}
++	unsigned pos = 0;
++	while (pos < g_agx_free_count && g_agx_free[pos].start < address) {
++		pos++;
++	}
++	bool merge_prev = (pos > 0 && g_agx_free[pos - 1].start + g_agx_free[pos - 1].size == address);
++	bool merge_next = (pos < g_agx_free_count && address + size == g_agx_free[pos].start);
++	if (merge_prev && merge_next) {
++		g_agx_free[pos - 1].size += size + g_agx_free[pos].size;
++		memmove(&g_agx_free[pos], &g_agx_free[pos + 1],
++		    (g_agx_free_count - pos - 1) * sizeof(g_agx_free[0]));
++		g_agx_free_count--;
++	} else if (merge_prev) {
++		g_agx_free[pos - 1].size += size;
++	} else if (merge_next) {
++		g_agx_free[pos].start = address;
++		g_agx_free[pos].size += size;
++	} else if (g_agx_free_count < AGX_FREE_MAX) {
++		memmove(&g_agx_free[pos + 1], &g_agx_free[pos],
++		    (g_agx_free_count - pos) * sizeof(g_agx_free[0]));
++		g_agx_free[pos].start = address;
++		g_agx_free[pos].size = size;
++		g_agx_free_count++;
++		if (g_agx_free_count > g_agx_va_holes) {
++			g_agx_va_holes = g_agx_free_count;
++		}
++	} else {
++		g_agx_va_lost += size;
++	}
++}
++
++void
++apple_agx_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest,
++    unsigned *holes, unsigned *most, uint64_t *lost, uint32_t *refused)
++{
++	agx_va_init_once();
++	uint64_t best = 0;
++	for (unsigned i = 0; i < g_agx_free_count; i++) {
++		if (g_agx_free[i].size > best) {
++			best = g_agx_free[i].size;
++		}
++	}
++	*used = g_agx_va_used;
++	*live = g_agx_va_live;
++	*largest = best;
++	*holes = g_agx_free_count;
++	*most = g_agx_va_holes;
++	*lost = g_agx_va_lost;
++	*refused = g_agx_va_refused;
++}
++
++bool
++apple_agx_gpu_map(uint64_t address, uint64_t phys, bool read_only)
++{
++	if (g_agx.gart_va == 0) {
++		return false;
++	}
++	uint32_t l1i = (uint32_t)((address >> 30) & 0x1ffu);
++	uint32_t l2i = (uint32_t)((address >> 21) & 0x1ffu);
++	uint32_t l3i = (uint32_t)((address >> 12) & 0x1ffu);
++	uint64_t *l1 = (uint64_t *)g_agx.gart_va;
++
++	if (g_agx_l2_va[l1i] == 0) {
++		uint64_t l2_pa = 0;
++		vm_offset_t l2_va = agx_alloc_pt_page(&l2_pa);
++		if (l2_va == 0) {
++			return false;
++		}
++		vm_offset_t l3_arr = 0;
++		if (kmem_alloc(kernel_map, &l3_arr, AGX_PT_ENTRIES * sizeof(vm_offset_t),
++		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++			return false;
++		}
++		g_agx_l2_va[l1i] = l2_va;
++		g_agx_l3_va[l1i] = (vm_offset_t *)l3_arr;
++		l1[l1i] = (l2_pa & ~0xfffULL) | AGX_PTE_TABLE;
++		FlushPoC_DcacheRegion((vm_offset_t)&l1[l1i], sizeof(uint64_t));
++	}
++
++	uint64_t *l2 = (uint64_t *)g_agx_l2_va[l1i];
++	if (g_agx_l3_va[l1i][l2i] == 0) {
++		uint64_t l3_pa = 0;
++		vm_offset_t l3_va = agx_alloc_pt_page(&l3_pa);
++		if (l3_va == 0) {
++			return false;
++		}
++		g_agx_l3_va[l1i][l2i] = l3_va;
++		l2[l2i] = (l3_pa & ~0xfffULL) | AGX_PTE_TABLE;
++		FlushPoC_DcacheRegion((vm_offset_t)&l2[l2i], sizeof(uint64_t));
++	}
++
++	uint64_t *l3 = (uint64_t *)g_agx_l3_va[l1i][l2i];
++	l3[l3i] = (phys != 0) ? ((phys & ~0xfffULL) | AGX_PTE_PAGE | (read_only ? AGX_PTE_RO : 0ULL)) : 0ULL;
++	FlushPoC_DcacheRegion((vm_offset_t)&l3[l3i], sizeof(uint64_t));
++	return true;
++}
++
++void
++apple_agx_gpu_mapped(void)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++bool
++apple_agx_gpu_unmap(uint64_t address, uint64_t size)
++{
++	for (uint64_t off = 0; off < size; off += 4096ULL) {
++		(void)apple_agx_gpu_map(address + off, 0, false);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	return true;
++}
++
++void
++apple_agx_gpu_to_memory(void *start, uint64_t size)
++{
++	if (start != NULL && size > 0) {
++		FlushPoC_DcacheRegion((vm_offset_t)start, (vm_size_t)size);
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
++}
++
++uint32_t
++apple_agx_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
++{
++	(void)addresses;
++	(void)words;
++	if (!g_agx.gpu_ready) {
++		return 0;
++	}
++	if (++g_agx.last_fence == 0) {
++		g_agx.last_fence = 1;
++	}
++	/* Ring DeviceControl doorbell to keep G10P firmware awake; full TA/3D/CL ring submission next */
++	agx_mbox_send(33u, 0x0083000000000010ULL);
++	g_agx.done_fence = g_agx.last_fence;
++	say("apple_agx: submit fence=%u count=%u\n", g_agx.last_fence, count);
++	return g_agx.last_fence;
++}
++
++bool
++apple_agx_gpu_done(uint32_t fence)
++{
++	return (int32_t)(g_agx.done_fence - fence) >= 0;
++}
++
++uint32_t
++apple_agx_gpu_last(void)
++{
++	return g_agx.last_fence;
++}
++
++void
++apple_agx_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
++{
++	*microseconds = 0;
++	*submissions = 0;
++	bzero(by, 7 * sizeof(uint32_t));
++}
++
++void
++apple_agx_gpu_ib(uint64_t ib[2])
++{
++	ib[0] = 0;
++	ib[1] = 0;
++}
++
++void
++apple_agx_gpu_report(const char *why)
++{
++	say("apple_agx: gpu_report(%s) fence=%u/%u\n", why ? why : "?", g_agx.done_fence, g_agx.last_fence);
++	agx_dump_crashlog_ascii();
++}
++
++bool
++apple_agx_gpu_recover(void)
++{
++	say("apple_agx: gpu_recover requested\n");
++	return false;
 +}
 +
 +static void
