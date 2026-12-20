@@ -14,10 +14,10 @@ index 739089d..5bcf105 100644
  bsd/dev/board/rtc.c	standard
 diff --git a/bsd/dev/board/apple_agx.c b/bsd/dev/board/apple_agx.c
 new file mode 100644
-index 0000000..8bff67d
+index 0000000..56fa230
 --- /dev/null
 +++ b/bsd/dev/board/apple_agx.c
-@@ -0,0 +1,781 @@
+@@ -0,0 +1,786 @@
 +/*
 + * Apple iPhone X (D221AP / T8015) AGX G10P GPU driver.
 + *
@@ -563,6 +563,11 @@ index 0000000..8bff67d
 +	/* HwDataA + 24 (0x18): GART root page table PA (16KB aligned -> written by G10P 0x80be to SGX+0x10000!) */
 +	uint64_t gart_pa = g_agx.init_pa + 0x38000ULL;
 +	memcpy(base + 0x10000u + 24u, &gart_pa, 8);
++
++	/* RegionC + 0x914c: pointer to 64-bit GPU context TTBR0 PA table (G10P 0x19abe -> SGX+0x17030/0x17038) */
++	uint32_t ctx_ttbr_fva = regC_fva + 0x9200u;
++	memcpy(base + 0x20000u + 0x914cu, &ctx_ttbr_fva, 4);
++	memcpy(base + 0x20000u + 0x9200u, &gart_pa, 8);
 +
 +	/* HwDataA + 1672 (0x688): SGX MMIO PA (0x204000000), +1684 (0x694): size (0x100000) -> mapped at 0xc2000000! */
 +	uint64_t sgx_mmio_pa = soc_base + 0x04000000ULL;
