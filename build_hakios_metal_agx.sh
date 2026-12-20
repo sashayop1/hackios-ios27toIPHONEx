@@ -60,5 +60,6 @@ echo "[4/4] Linking, pacstripping, and ad-hoc signing $OUT..."
 
 "$ROOT/pacstrip" macho "$OUT" "$OUT.strip"
 mv "$OUT.strip" "$OUT"
+install_name_tool -change /System/Library/Frameworks/Metal.framework/Versions/A/Metal /System/Library/Frameworks/Metal.framework/Metal "$OUT"
 ldid -S "$OUT"
 ls -lh "$OUT"
