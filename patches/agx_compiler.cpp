@@ -1,0 +1,441 @@
+// Apple AGX G10P (T8015) shader compiler backend for hakios-metal:
+// Apple AIR -> NIR (libair.a) -> Apple AGX ISA (Mesa 25.0.7 libasahi_compiler.a).
+#include "hakios-metal/compiler.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+#include "nir.h"
+#include "nir_builder.h"
+#include "nir_air.h"
+#include "asahi/compiler/agx_compile.h"
+#include "util/ralloc.h"
+
+extern "C" void agx_preprocess_nir(nir_shader *nir, const nir_shader *libagx);
+
+namespace hakios::metal {
+
+namespace {
+
+thread_local std::vector<LinkedFunction> tLinked;
+thread_local const KernelStageInput* tStageIn = nullptr;
+
+bool refuse(std::string* why, const std::string& msg) {
+    if (why) *why = msg;
+    return false;
+}
+
+Resource::Kind mapKind(enum air_resource_kind k) {
+    switch (k) {
+    case AIR_RESOURCE_CONSTANT_BUFFER:    return Resource::kConstantBuffer;
+    case AIR_RESOURCE_DEVICE_BUFFER:      return Resource::kDeviceBuffer;
+    case AIR_RESOURCE_THREADGROUP_BUFFER: return Resource::kThreadgroupBuffer;
+    case AIR_RESOURCE_TEXTURE:            return Resource::kTexture;
+    case AIR_RESOURCE_IMAGE:              return Resource::kImage;
+    case AIR_RESOURCE_SAMPLER:            return Resource::kSampler;
+    }
+    return Resource::kDeviceBuffer;
+}
+
+std::vector<Resource> copyResources(const struct air_shader_info& info) {
+    std::vector<Resource> out;
+    out.reserve(info.num_resources);
+    for (unsigned i = 0; i < info.num_resources; i++) {
+        const air_resource& r = info.resources[i];
+        Resource res{};
+        res.kind = mapKind(r.kind);
+        res.index = r.index;
+        res.sizeBytes = r.size;
+        res.read = r.read;
+        res.write = r.write;
+        res.irWrite = r.ir_write;
+        res.nullTexture = r.null_texture;
+        res.inlineSampler = r.inline_sampler;
+        if (r.type_name) res.typeName = r.type_name;
+        res.argbufSet = r.argbuf_set;
+        res.argbufOffset = r.argbuf_whole ? kArgbufWhole : r.argbuf_offset;
+        out.push_back(std::move(res));
+    }
+    return out;
+}
+
+std::vector<air_constant_value> buildConstants(const FunctionConstants& constants) {
+    std::vector<air_constant_value> out;
+    out.reserve(constants.size());
+    for (const auto& c : constants) {
+        air_constant_value v{};
+        v.index = c.index;
+        v.bits = c.bits;
+        memcpy(v.more, c.more, sizeof(v.more));
+        out.push_back(v);
+    }
+    return out;
+}
+
+}  // namespace
+
+LinkedScope::LinkedScope(std::vector<LinkedFunction> functions) : saved_(std::move(tLinked)) { tLinked = std::move(functions); }
+LinkedScope::~LinkedScope() { tLinked = std::move(saved_); }
+StageInScope::StageInScope(const KernelStageInput* input) : saved_(tStageIn) { tStageIn = input; }
+StageInScope::~StageInScope() { tStageIn = saved_; }
+
+bool hasCompiler() { return true; }
+const char* compilerBuild() { return "agx-g10p-mesa25"; }
+unsigned stageCachePrune() { return 0; }
+std::string stageCacheFileName(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t) { return {}; }
+std::unique_ptr<CompiledStage> compileStageCached(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t) { return nullptr; }
+
+bool knownBufferControlBytes(const void*, size_t, const FunctionConstants&, uint32_t, size_t length, std::vector<uint8_t>* mask, std::string*) {
+    if (mask) mask->assign(length, 0);
+    return true;
+}
+
+bool guessStageInput(const void* bitcode, size_t size, uint32_t firstBuffer, KernelStageInput* out) {
+    static const struct { const char* name; uint32_t format, bytes; } kTypes[] = {
+        {"float", 28, 4}, {"float2", 29, 8}, {"float3", 30, 12}, {"float4", 31, 16},
+        {"half", 53, 2}, {"half2", 25, 4}, {"half3", 26, 6}, {"half4", 27, 8},
+        {"int", 32, 4}, {"int2", 33, 8}, {"int3", 34, 12}, {"int4", 35, 16},
+        {"uint", 36, 4}, {"uint2", 37, 8}, {"uint3", 38, 12}, {"uint4", 39, 16},
+        {"uchar4", 3, 4}, {"char4", 6, 4}, {"ushort2", 13, 4}, {"ushort4", 15, 8},
+        {"short2", 16, 4}, {"short4", 18, 8}, {"uchar", 45, 1}, {"ushort", 49, 2},
+    };
+    void* mem = ralloc_context(nullptr);
+    unsigned locations[31];
+    const char* types[31];
+    const int n = air_module_stage_in(mem, bitcode, size, locations, types, 31);
+    out->attributes.clear();
+    out->layouts.clear();
+    for (int i = 0; i < n && i < 31; i++) {
+        const char* t = types[i];
+        if (std::strncmp(t, "packed_", 7) == 0) t += 7;
+        uint32_t format = 31, bytes = 16;
+        for (const auto& k : kTypes)
+            if (std::strcmp(k.name, t) == 0) format = k.format, bytes = k.bytes;
+        const uint32_t buffer = firstBuffer - uint32_t(i);
+        out->attributes.push_back(KernelStageInput::Attribute{locations[i], format, 0, buffer});
+        out->layouts.push_back(KernelStageInput::Layout{buffer, bytes, 5, 1});
+    }
+    ralloc_free(mem);
+    return n > 0;
+}
+
+static bool lowerAgxBufferIntr(nir_builder* b, nir_intrinsic_instr* intr, void*) {
+    b->cursor = nir_before_instr(&intr->instr);
+    switch (intr->intrinsic) {
+    case nir_intrinsic_load_ubo: {
+        unsigned idx = nir_src_is_const(intr->src[0]) ? nir_src_as_uint(intr->src[0]) : 0;
+        nir_def* base = nir_load_preamble(b, 1, 64, .base = static_cast<int>(idx * 4u));
+        nir_def* off = nir_u2u64(b, intr->src[1].ssa);
+        nir_def* addr = nir_iadd(b, base, off);
+        nir_def* val = nir_load_global_constant(b, addr, nir_intrinsic_align(intr),
+                                                intr->def.num_components, intr->def.bit_size);
+        nir_def_rewrite_uses(&intr->def, val);
+        nir_instr_remove(&intr->instr);
+        return true;
+    }
+    case nir_intrinsic_load_ssbo: {
+        unsigned idx = nir_src_is_const(intr->src[0]) ? nir_src_as_uint(intr->src[0]) : 0;
+        nir_def* base = nir_load_preamble(b, 1, 64, .base = static_cast<int>(idx * 4u));
+        nir_def* off = nir_u2u64(b, intr->src[1].ssa);
+        nir_def* addr = nir_iadd(b, base, off);
+        nir_def* val = nir_load_global(b, addr, nir_intrinsic_align(intr),
+                                       intr->def.num_components, intr->def.bit_size);
+        nir_def_rewrite_uses(&intr->def, val);
+        nir_instr_remove(&intr->instr);
+        return true;
+    }
+    case nir_intrinsic_store_ssbo: {
+        unsigned idx = nir_src_is_const(intr->src[1]) ? nir_src_as_uint(intr->src[1]) : 0;
+        nir_def* base = nir_load_preamble(b, 1, 64, .base = static_cast<int>(idx * 4u));
+        nir_def* off = nir_u2u64(b, intr->src[2].ssa);
+        nir_def* addr = nir_iadd(b, base, off);
+        nir_store_global(b, addr, nir_intrinsic_align(intr), intr->src[0].ssa, nir_intrinsic_write_mask(intr));
+        nir_instr_remove(&intr->instr);
+        return true;
+    }
+    case nir_intrinsic_ssbo_atomic: {
+        unsigned idx = nir_src_is_const(intr->src[0]) ? nir_src_as_uint(intr->src[0]) : 0;
+        nir_def* base = nir_load_preamble(b, 1, 64, .base = static_cast<int>(idx * 4u));
+        nir_def* off = nir_u2u64(b, intr->src[1].ssa);
+        nir_def* addr = nir_iadd(b, base, off);
+        nir_def* val = nir_global_atomic(b, intr->def.bit_size, addr, intr->src[2].ssa,
+                                         .atomic_op = nir_intrinsic_atomic_op(intr));
+        nir_def_rewrite_uses(&intr->def, val);
+        nir_instr_remove(&intr->instr);
+        return true;
+    }
+    case nir_intrinsic_load_num_workgroups: {
+        nir_def* v = nir_load_preamble(b, intr->def.num_components, intr->def.bit_size, .base = 128u);
+        nir_def_rewrite_uses(&intr->def, v);
+        nir_instr_remove(&intr->instr);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static void logNirIntrinsics(nir_shader* nir, const char* tag) {
+    nir_function_impl* impl = nir_shader_get_entrypoint(nir);
+    if (!impl) return;
+    fprintf(stderr, "agx_compiler[%s]: intrinsics:", tag);
+    uint64_t seen[16] = {};
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+                unsigned op = nir_instr_as_intrinsic(instr)->intrinsic;
+                if (op < 1024 && !(seen[op / 64] & (1ULL << (op % 64)))) {
+                    seen[op / 64] |= (1ULL << (op % 64));
+                    fprintf(stderr, " %s", nir_intrinsic_infos[op].name);
+                }
+            }
+        }
+    }
+    fprintf(stderr, "\n");
+    fflush(stderr);
+}
+
+static void prepareAgxNir(nir_shader* nir) {
+    nir_lower_system_values(nir);
+    if (nir->info.stage == MESA_SHADER_COMPUTE) {
+        nir_lower_compute_system_values(nir, nullptr);
+    }
+    nir_shader_intrinsics_pass(nir, lowerAgxBufferIntr, nir_metadata_control_flow, nullptr);
+    agx_preprocess_nir(nir, nullptr);
+    logNirIntrinsics(nir, nir->info.name ? nir->info.name : "shader");
+}
+
+std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
+    void* mem = ralloc_context(nullptr);
+    auto fcs = buildConstants(constants);
+    air_to_nir_options aopts{};
+    aopts.constants = fcs.empty() ? nullptr : fcs.data();
+    aopts.num_constants = unsigned(fcs.size());
+    aopts.library_wrapper = true;
+    air_shader_info ainfo{};
+    const char* err = nullptr;
+    nir_shader* nir = air_to_nir(mem, bitcode, size, nullptr, &aopts, &agx_nir_options, &ainfo, &err);
+    if (!nir) {
+        refuse(why, std::string("AGX air_to_nir failed: ") + (err ? err : "unknown"));
+        ralloc_free(mem);
+        return nullptr;
+    }
+    if (nir->info.stage != MESA_SHADER_COMPUTE) {
+        refuse(why, "AGX compileAir: not a compute kernel");
+        ralloc_free(mem);
+        return nullptr;
+    }
+
+    prepareAgxNir(nir);
+
+    agx_shader_key key{};
+    agx_shader_part part{};
+    agx_compile_shader_nir(nir, &key, nullptr, &part);
+
+    auto out = std::make_unique<CompiledKernel>();
+    out->name = ainfo.entry_point ? ainfo.entry_point : (nir->info.name ? nir->info.name : "agx_kernel");
+    out->resources = copyResources(ainfo);
+    const size_t nwords = (part.info.binary_size + 3u) / 4u;
+    out->words.resize(nwords, 0);
+    if (part.binary && part.info.binary_size > 0) {
+        memcpy(out->words.data(), part.binary, part.info.binary_size);
+    }
+    out->kernel.words = out->words.data();
+    out->kernel.numWords = uint32_t(out->words.size());
+    out->kernel.maxReg = int32_t(part.info.nr_gprs);
+    out->kernel.name = out->name.c_str();
+    out->kernel.localSize[0] = nir->info.workgroup_size[0];
+    out->kernel.localSize[1] = nir->info.workgroup_size[1];
+    out->kernel.localSize[2] = nir->info.workgroup_size[2];
+    out->kernel.localSizeVariable = nir->info.workgroup_size_variable || (nir->info.workgroup_size[0] == 0);
+    out->threadgroupBytes = part.info.local_size;
+    fprintf(stderr, "agx_compiler: compiled compute '%s' -> %u bytes AGX ISA (gprs=%u, local=%u, res=%zu)\n",
+            out->name.c_str(), part.info.binary_size, part.info.nr_gprs, part.info.local_size, out->resources.size());
+    fflush(stderr);
+
+    free(part.binary);
+    ralloc_free(mem);
+    return out;
+}
+
+std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants,
+                                            uint32_t iboBase, const KnownBuffer*, uint32_t) {
+    void* mem = ralloc_context(nullptr);
+    auto fcs = buildConstants(constants);
+    air_to_nir_options aopts{};
+    aopts.constants = fcs.empty() ? nullptr : fcs.data();
+    aopts.num_constants = unsigned(fcs.size());
+    aopts.library_wrapper = true;
+    air_shader_info ainfo{};
+    const char* err = nullptr;
+    nir_shader* nir = air_to_nir(mem, bitcode, size, nullptr, &aopts, &agx_nir_options, &ainfo, &err);
+    if (!nir) {
+        refuse(why, std::string("AGX compileStage air_to_nir failed: ") + (err ? err : "unknown"));
+        ralloc_free(mem);
+        return nullptr;
+    }
+    if (nir->info.stage != MESA_SHADER_VERTEX && nir->info.stage != MESA_SHADER_FRAGMENT) {
+        refuse(why, "AGX compileStage: not a vertex or fragment stage");
+        ralloc_free(mem);
+        return nullptr;
+    }
+
+    prepareAgxNir(nir);
+
+    agx_shader_key key{};
+    agx_shader_part part{};
+    agx_compile_shader_nir(nir, &key, nullptr, &part);
+
+    auto out = std::make_unique<CompiledStage>();
+    out->name = ainfo.entry_point ? ainfo.entry_point : (nir->info.name ? nir->info.name : "agx_stage");
+    out->resources = copyResources(ainfo);
+    out->iboBase = iboBase;
+    const size_t nwords = (part.info.binary_size + 3u) / 4u;
+    out->words.resize(nwords, 0);
+    if (part.binary && part.info.binary_size > 0) {
+        memcpy(out->words.data(), part.binary, part.info.binary_size);
+    }
+    out->stage.kind = (nir->info.stage == MESA_SHADER_VERTEX) ? uint8_t(kStageVertex) : uint8_t(kStageFragment);
+    out->stage.k.words = out->words.data();
+    out->stage.k.numWords = uint32_t(out->words.size());
+    out->stage.k.maxReg = int32_t(part.info.nr_gprs);
+    out->stage.k.name = out->name.c_str();
+    fprintf(stderr, "agx_compiler: compiled stage=%d '%s' -> %u bytes AGX ISA (gprs=%u, res=%zu)\n",
+            int(nir->info.stage), out->name.c_str(), part.info.binary_size, part.info.nr_gprs, out->resources.size());
+    fflush(stderr);
+
+    free(part.binary);
+    ralloc_free(mem);
+    return out;
+}
+
+std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, std::shared_ptr<CompiledStage> fs, PixelFormat,
+                                             std::string* why) {
+    if (!vs || !fs) {
+        refuse(why, "AGX linkProgram needs both vertex and fragment stages");
+        return nullptr;
+    }
+    auto out = std::make_unique<CompiledProgram>();
+    out->vs = std::move(vs);
+    out->fs = std::move(fs);
+    out->name = out->vs->name + "+" + out->fs->name;
+    out->program.vs = out->vs->stage;
+    out->program.fs = out->fs->stage;
+    out->program.ssboWrites = uint8_t((out->vs->writesMemory ? 1 : 0) | (out->fs->writesMemory ? 2 : 0));
+    out->program.name = out->name.c_str();
+    return out;
+}
+
+bool functionReflection(const void* bitcode, size_t size, std::string* text, std::string* why) {
+    void* mem = ralloc_context(nullptr);
+    const char* out = nullptr;
+    const char* error = nullptr;
+    const int n = air_module_reflection(mem, bitcode, size, &out, &error);
+    if (n < 0) {
+        ralloc_free(mem);
+        return refuse(why, std::string("AIR reflection failed: ") + (error ? error : "unknown"));
+    }
+    *text = out ? out : "";
+    ralloc_free(mem);
+    return true;
+}
+
+bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::vector<std::pair<uint32_t, uint32_t>>* members, std::string* why) {
+    void* mem = ralloc_context(nullptr);
+    air_to_nir_options options{};
+    options.interface_only = true;
+    air_shader_info info{};
+    const char* error = nullptr;
+    nir_shader* nir = air_to_nir(mem, bitcode, size, nullptr, &options, &agx_nir_options, &info, &error);
+    if (!nir) {
+        ralloc_free(mem);
+        return refuse(why, std::string("AIR interface failed: ") + (error ? error : "unknown"));
+    }
+    members->clear();
+    for (unsigned i = 0; i < info.num_resources; i++) {
+        const air_resource& r = info.resources[i];
+        if (r.argbuf_set == set && !r.argbuf_whole) members->emplace_back(r.argbuf_id, r.argbuf_offset);
+    }
+    ralloc_free(mem);
+    if (members->empty()) {
+        return refuse(why, "no argument buffer at index " + std::to_string(set));
+    }
+    std::sort(members->begin(), members->end());
+    return true;
+}
+
+bool bindArgumentBuffers(const std::vector<Resource>& resources, Bindings* b, std::vector<std::shared_ptr<const void>>* kept, std::string* why) {
+    const std::vector<Binding> sets = b->buffers;
+    for (const Resource& r : resources) {
+        if (r.argbufSet == ~0u) continue;
+        switch (r.kind) {
+        case Resource::kConstantBuffer:
+        case Resource::kDeviceBuffer:
+            if (r.index < b->buffers.size()) b->buffers[r.index] = Binding{};
+            break;
+        case Resource::kTexture:
+        case Resource::kImage:
+            if (r.index < b->textures.size()) b->textures[r.index] = nullptr;
+            break;
+        case Resource::kSampler:
+            if (r.index < b->samplers.size()) b->samplers[r.index] = nullptr;
+            break;
+        default:
+            break;
+        }
+        if (r.argbufSet >= sets.size() || sets[r.argbufSet].buffer == nullptr) {
+            return refuse(why, "argument buffer " + std::to_string(r.argbufSet) + " is not bound");
+        }
+        const Binding& set = sets[r.argbufSet];
+        if (r.argbufOffset == kArgbufWhole) {
+            if (b->buffers.size() <= r.index) b->buffers.resize(r.index + 1);
+            b->buffers[r.index] = set;
+            continue;
+        }
+        const uint64_t bound = set.offset <= set.buffer->length() ? set.buffer->length() - set.offset : 0;
+        if (set.buffer->contents() == nullptr || set.offset > set.buffer->length() || r.argbufOffset > bound || 8 > bound - r.argbufOffset) {
+            return refuse(why, "argument buffer member out of bounds");
+        }
+        uint64_t word = 0;
+        memcpy(&word, static_cast<const uint8_t*>(set.buffer->contents()) + set.offset + r.argbufOffset, 8);
+        if (word == 0) continue;
+        switch (r.kind) {
+        case Resource::kConstantBuffer:
+        case Resource::kDeviceBuffer: {
+            uint64_t offset = 0;
+            std::shared_ptr<Buffer> buffer = bufferAt(word, &offset);
+            if (!buffer) continue;
+            if (b->buffers.size() <= r.index) b->buffers.resize(r.index + 1);
+            b->buffers[r.index] = Binding{buffer.get(), offset};
+            kept->push_back(buffer);
+            break;
+        }
+        case Resource::kTexture:
+        case Resource::kImage: {
+            std::shared_ptr<Texture> t = Texture::byResourceId(word);
+            if (!t) continue;
+            if (b->textures.size() <= r.index) b->textures.resize(r.index + 1, nullptr);
+            b->textures[r.index] = t.get();
+            kept->push_back(t);
+            break;
+        }
+        case Resource::kSampler: {
+            const Sampler* s = samplerById(word);
+            if (!s) continue;
+            if (b->samplers.size() <= r.index) b->samplers.resize(r.index + 1, nullptr);
+            b->samplers[r.index] = s;
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    return true;
+}
+
+bool preferWithoutPreamble(const Kernel& with, const Kernel& without) {
+    return without.pvtmemSize < with.pvtmemSize || (without.pvtmemSize == with.pvtmemSize && without.maxReg < with.maxReg);
+}
+
+}  // namespace hakios::metal

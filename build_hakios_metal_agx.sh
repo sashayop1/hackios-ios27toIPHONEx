@@ -33,7 +33,7 @@ done
 
 echo "[3/4] Compiling AGX shader compiler backend (AIR -> NIR -> Asahi AGX)..."
 "$CXX" -arch arm64e -isysroot "$SDK" -isystem "$CXXINC" -I"$ROOT/sdk_fix" \
-  -D_DARWIN_C_SOURCE -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC -DNDEBUG -O2 -std=c++17 -Wno-invalid-constexpr -mios-version-min=16.0 \
+  -D_DARWIN_C_SOURCE -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC -DNDEBUG -DMESA_DEBUG=0 -DHAVE_FUNC_ATTRIBUTE_PACKED -O2 -std=c++17 -Wno-invalid-constexpr -mios-version-min=16.0 \
   -I"$M/include" \
   -isystem "$SRC/src" -isystem "$SRC/include" -isystem "$SRC/src/compiler" -isystem "$SRC/src/compiler/nir" \
   -isystem "$SRC/src/compiler/air" -isystem "$SRC/src/gallium/include" \
@@ -62,4 +62,10 @@ echo "[4/4] Linking, pacstripping, and ad-hoc signing $OUT..."
 mv "$OUT.strip" "$OUT"
 install_name_tool -change /System/Library/Frameworks/Metal.framework/Versions/A/Metal /System/Library/Frameworks/Metal.framework/Metal "$OUT"
 ldid -S "$OUT"
+BAD=$(nm -u "$OUT" | grep -E "hakios|agx|nir|air|mesa" || true)
+if [ -n "$BAD" ]; then
+  echo "ERROR: undefined symbols in $OUT:" >&2
+  echo "$BAD" >&2
+  exit 1
+fi
 ls -lh "$OUT"
