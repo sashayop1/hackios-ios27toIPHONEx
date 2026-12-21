@@ -177,7 +177,7 @@ index 1ebc7a6..06d129e 100644
  
  	if (!gpu_kept || !gpu_recover) {
 diff --git a/bsd/dev/board/apple_agx.c b/bsd/dev/board/apple_agx.c
-index f0b896f..47fffcd 100644
+index f0b896f..7d72b2a 100644
 --- a/bsd/dev/board/apple_agx.c
 +++ b/bsd/dev/board/apple_agx.c
 @@ -7,6 +7,7 @@
@@ -196,7 +196,7 @@ index f0b896f..47fffcd 100644
  extern const uint8_t *hakios_image_file(const char *dir, const char *name,
      uint64_t *size, int *disk_out);
  
-@@ -99,10 +101,19 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name,
+@@ -99,10 +101,24 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name,
  struct apple_agx_state {
  	int mode;
  	int steps;
@@ -211,12 +211,17 @@ index f0b896f..47fffcd 100644
 +	uint64_t init_pa;
 +	uint64_t gart_pa;
 +	vm_offset_t gart_va;
++	vm_offset_t rings_va;
++	vm_offset_t sgx_va;
++	uint32_t cl0_wptr;
++	uint32_t wq_wptr;
++	uint32_t submissions;
 +	uint32_t last_fence;
 +	uint32_t done_fence;
  	uint64_t ep_bitmap[4];
  };
  
-@@ -343,6 +354,8 @@ agx_run_rtkit_handshake(void)
+@@ -343,6 +359,8 @@ agx_run_rtkit_handshake(void)
  				    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
  					FlushPoC_DcacheRegion(cva, bytes);
  					cpa = (uint64_t)kvtophys(cva);
@@ -225,7 +230,7 @@ index f0b896f..47fffcd 100644
  				}
  				say("apple_agx: CRASHLOG BUF_REQ npages=%u req_iova=0x%llx -> pa=0x%llx\n",
  				    npages, (unsigned long long)req_iova, (unsigned long long)cpa);
-@@ -352,7 +365,7 @@ agx_run_rtkit_handshake(void)
+@@ -352,7 +370,7 @@ agx_run_rtkit_handshake(void)
  			}
  		}
  
@@ -234,7 +239,7 @@ index f0b896f..47fffcd 100644
  			break;
  		}
  		sleep_ms(10);
-@@ -365,6 +378,733 @@ agx_run_rtkit_handshake(void)
+@@ -365,6 +383,978 @@ agx_run_rtkit_handshake(void)
  	    rd(g_agx.reg0_va + AKF_I2A_CTRL_ALT));
  }
  
@@ -313,6 +318,10 @@ index f0b896f..47fffcd 100644
 +	uint16_t flags;
 +};
 +
++static vm_offset_t agx_alloc_pt_page(uint64_t *pa_out);
++bool apple_agx_gpu_map(uint64_t address, uint64_t phys, bool read_only);
++void apple_agx_gpu_mapped(void);
++
 +static void
 +agx_step4_initdata_probe(uint64_t soc_base)
 +{
@@ -378,6 +387,7 @@ index f0b896f..47fffcd 100644
 +	}
 +	FlushPoC_DcacheRegion(rings_va, rings_sz);
 +	rings_pa = (uint64_t)kvtophys(rings_va);
++	g_agx.rings_va = rings_va;
 +	const uint32_t rings_fva = 0x93030000u;
 +
 +	uint8_t *base = (uint8_t *)g_agx.init_va;
@@ -411,6 +421,15 @@ index f0b896f..47fffcd 100644
 +	uint32_t ev_rb_fva = ev_fva + 0x1000u;
 +	memcpy(regB_ptr + 0x68u, &ev_st_fva, 4);
 +	memcpy(regB_ptr + 0x6cu, &ev_rb_fva, 4);
++	/* RegionB + 0x80/+0x84: FWLog/Fault Ring (log_st @ regA+0x1c00 uncached, log_rb @ regB+0x4000, 60B/entry) */
++	uint32_t log_st_fva = regA_fva + 0x1c00u;
++	uint32_t log_rb_fva = regB_fva + 0x4000u;
++	memcpy(regB_ptr + 0x70u, &log_st_fva, 4);
++	memcpy(regB_ptr + 0x74u, &log_rb_fva, 4);
++	memcpy(regB_ptr + 0x78u, &log_st_fva, 4);
++	memcpy(regB_ptr + 0x7cu, &log_rb_fva, 4);
++	memcpy(regB_ptr + 0x80u, &log_st_fva, 4);
++	memcpy(regB_ptr + 0x84u, &log_rb_fva, 4);
 +	/* RegionB + 224/228/232 = TA/3D/CL stats, + 236 = PowerData, + 240 = FwStatus, + 244 = HwDataB, + 252 = HwDataA */
 +	uint32_t ta_st = regB_fva + 0x3000u;
 +	uint32_t td_st = regB_fva + 0x3400u;
@@ -450,6 +469,18 @@ index f0b896f..47fffcd 100644
 +	g_agx.gart_va = g_agx.init_va + 0x38000u;
 +	memcpy(base + 0x10000u + 24u, &gart_pa, 8);
 +
++	/* Pre-map 16KB CDM command stream buffer at GPU VA 0x100000000 BEFORE InitData (so TTBR0/TLB sees it!) */
++	uint64_t cdm_pa = 0;
++	vm_offset_t cdm_va = agx_alloc_pt_page(&cdm_pa);
++	const uint64_t cdm_gpu_va = 0x100000000ULL;
++	if (cdm_va != 0) {
++		uint32_t cdm_term = 0x80000000u; /* G10P/Rogue CDM_CTRL_BLOCK_TYPE_STREAM_TERMINATE (2 << 30) */
++		memcpy((void *)cdm_va, &cdm_term, 4);
++		FlushPoC_DcacheRegion(cdm_va, 4096u);
++		(void)apple_agx_gpu_map(cdm_gpu_va, cdm_pa, false);
++		apple_agx_gpu_mapped();
++	}
++
 +	/* RegionC + 0x9148: ctx TLB gen table (compared against RegionB+0x100 at G10P 0x19d02..0x19d0e)
 +	 * RegionC + 0x914c: pointer to 64-bit GPU context TTBR0 PA table (G10P 0x19abe -> SGX+0x17030/0x17038)
 +	 * RegionC + 0xb1bc: non-zero triggers G10P 0x1c78a -> 0x146aa to populate TA/3D/CL WorkItem callbacks! */
@@ -469,6 +500,17 @@ index f0b896f..47fffcd 100644
 +	memcpy(base + 0x10000u + 1672u, &sgx_mmio_pa, 8);
 +	memcpy(base + 0x10000u + 1684u, &sgx_mmio_sz, 4);
 +
++	/* HwDataA + 0x15f8..0x1608: pipe enable flags (0x7 = TA|3D|CL) & slot masks (copied to 0x32758..0x32768 at 0x1982c) */
++	uint32_t pipe_en = 0x7u, slot_en = 0x1u;
++	memcpy(base + 0x10000u + 0x15f8u, &pipe_en, 4);
++	memcpy(base + 0x10000u + 0x1600u, &slot_en, 4);
++	memcpy(base + 0x10000u + 0x1604u, &slot_en, 4);
++	memcpy(base + 0x10000u + 0x1608u, &slot_en, 4);
++
++	/* PowerData + 0x38 = 1: tells G10P InitData (0x1c58c) that SGX is powered ON so it runs 0x8070 (GART/MMU/IRQ) & 0x19abe (TTBR0)! */
++	uint32_t pwr_on = 1u;
++	memcpy(base + 0x30000u + 0x38u, &pwr_on, 4);
++
 +	/* Populate AGFInitData (+24=RegionB, +28=RegionC, +32=RegionA, +140=mem_desc_pa, +148=7) */
 +	uint32_t md_lo = (uint32_t)(mem_desc_pa & 0xffffffffu);
 +	uint32_t md_hi = (uint32_t)(mem_desc_pa >> 32);
@@ -483,6 +525,15 @@ index f0b896f..47fffcd 100644
 +	FlushPoC_DcacheRegion(regB_va, regB_sz);
 +	FlushPoC_DcacheRegion(g_agx.init_va, init_sz);
 +	__asm__ volatile("dsb sy" ::: "memory");
++
++	/* Power ON SGX 3D cores via Fender (reg1 + 0x1000 = 0x204d01000) -> P-state 1 (0x11) BEFORE InitData! */
++	uint32_t fnd_before = rd(g_agx.reg1_va + 0x1000u);
++	say("apple_agx: Step 4a — Fender reg1[0x1000] before=0x%08x -> writing 0x11 (P-state 1 ON)\n",
++	    fnd_before);
++	wr(g_agx.reg1_va + 0x1000u, 0x11u);
++	__asm__ volatile("dsb sy" ::: "memory");
++	sleep_ms(50);
++	say("apple_agx: Step 4a — Fender reg1[0x1000] after=0x%08x\n", rd(g_agx.reg1_va + 0x1000u));
 +
 +	/* G10P FW (0x19346) checks ((msg >> 48) & 0xbf) == 0x81 on ep=32 */
 +	uint64_t init_msg = 0x0081000000000000ULL | (g_agx.init_pa & 0xfffffffffffULL);
@@ -504,15 +555,6 @@ index f0b896f..47fffcd 100644
 +		}
 +		sleep_ms(10);
 +	}
-+
-+	/* Phase 2 Step 5a: Power ON SGX 3D cores via Fender (reg1 + 0x1000 = 0x204d01000) -> P-state 1 (0x11) */
-+	uint32_t fnd_before = rd(g_agx.reg1_va + 0x1000u);
-+	say("apple_agx: Step 5a — Fender reg1[0x1000] before=0x%08x -> writing 0x11 (P-state 1 ON)\n",
-+	    fnd_before);
-+	sleep_ms(200);
-+	wr(g_agx.reg1_va + 0x1000u, 0x11u);
-+	__asm__ volatile("dsb sy" ::: "memory");
-+	sleep_ms(50);
 +	uint32_t fnd_after = rd(g_agx.reg1_va + 0x1000u);
 +	say("apple_agx: Step 5a — Fender reg1[0x1000] after=0x%08x\n", fnd_after);
 +
@@ -547,39 +589,84 @@ index f0b896f..47fffcd 100644
 +		uint32_t wq_state_fva = regC_fva + 0x8200u;
 +		uint32_t wq_meta_fva  = regC_fva + 0x8400u;
 +		uint32_t wq_ring_fva  = regC_fva + 0x8600u;
-+		uint32_t wq_item_fva  = regC_fva + 0x8800u;
++		uint32_t wq_item_fva  = regC_fva + 0x9800u; /* WorkItem (0x300B, cmd_type=3 RunCompute) */
 +		uint32_t wq_list_fva  = regC_fva + 0x8900u; /* TAILQ_HEAD { first=0, last=&first } for WorkQueueInfo+0x08 */
-+		uint32_t wq_barr_fva  = regC_fva + 0x8a00u;
-+		uint32_t wq_mseq_fva  = regC_fva + 0x8c00u; /* micro_seq: opcode 0x18 = Retire */
++		uint32_t wq_barr_fva  = regA_fva + 0x1b00u; /* 0x74B barrier/stamp struct (uncached RegionA) */
++		uint32_t wq_mseq_fva  = regC_fva + 0x8c00u; /* micro_seq: StartCL(0x29, 0x48B) + RetireStamp(0x2b, 0x20B) */
++		uint32_t wq_regd_fva  = regC_fva + 0x8e00u; /* ComputeRegData: CDM_CTRL_STREAM_START, USC_EXEC_BASE, per-core */
++		uint32_t wq_zero_fva  = regC_fva + 0x8f00u; /* *ptr == 0 */
++		uint32_t wq_one_fva   = regC_fva + 0x8f08u; /* *ptr == 1 */
++		uint32_t wq_stat_fva  = regA_fva + 0x1a00u; /* StartCL stats scratch (uncached RegionA) */
 +		uint32_t wq_dag_fva   = regC_fva + 0xa000u; /* 128 x 44B DAG stamp table (WorkQueueInfo+0x0c -> 0x5db1c) */
 +		uint32_t wq_ring_sz   = 64u;
 +		uint32_t wq_pipe_cl   = 2u; /* WorkQueueInfo+0x20: pipe_type (0=TA, 1=3D, 2=CL); +0x38: priority (0..3) */
++		uint32_t wq_slot_mask = 0xffffffffu; /* WorkQueueInfo+0x44: allowed hardware execution slots mask (0xd916) */
++
 +		memcpy(base + 0x20000u + 0x8000u + 0x00u, &wq_state_fva, 4);
 +		memcpy(base + 0x20000u + 0x8000u + 0x04u, &wq_ring_fva,  4);
 +		memcpy(base + 0x20000u + 0x8000u + 0x08u, &wq_list_fva,  4);
 +		memcpy(base + 0x20000u + 0x8000u + 0x0cu, &wq_dag_fva,   4);
 +		memcpy(base + 0x20000u + 0x8000u + 0x20u, &wq_pipe_cl,   4);
++		memcpy(base + 0x20000u + 0x8000u + 0x44u, &wq_slot_mask, 4);
 +		memcpy(base + 0x20000u + 0x8000u + 0x84u, &wq_meta_fva,  4);
 +		memcpy(base + 0x20000u + 0x8200u + 0x50u, &wq_ring_sz,   4);
 +		memcpy(base + 0x20000u + 0x8600u + 0x00u, &wq_item_fva,  4);
 +		memcpy(base + 0x20000u + 0x8900u + 0x04u, &wq_list_fva,  4); /* TAILQ_INIT: last = &first */
-+		/* Minimal CL0 Barrier WorkItem (cmd_type=7): +0x0c=barrier_data, +0x18=mseq_ptr, +0x1c=mseq_sz(32), +0x20=stamp_val(1)
-+		 * micro_seq op=0x2b (RetireStamp, 32B): +0x00=0x2b, +0x0c=stamp_fva(RegionA+0x1800), +0x10=0x1337c0de */
-+		uint32_t wi_type = 7u, wi_mseq_sz = 32u, wi_stamp = 1u;
-+		uint32_t mseq_op = 0x0000002bu, mseq_stamp_fva = regA_fva + 0x1800u, mseq_stamp_val = 0x1337c0deu;
-+		memcpy(base + 0x20000u + 0x8c00u + 0x00u, &mseq_op,        4);
-+		memcpy(base + 0x20000u + 0x8c00u + 0x0cu, &mseq_stamp_fva, 4);
-+		memcpy(base + 0x20000u + 0x8c00u + 0x10u, &mseq_stamp_val, 4);
-+		memcpy(base + 0x20000u + 0x8800u + 0x00u, &wi_type,        4);
-+		memcpy(base + 0x20000u + 0x8800u + 0x0cu, &wq_barr_fva,    4);
-+		memcpy(base + 0x20000u + 0x8800u + 0x18u, &wq_mseq_fva,    4);
-+		memcpy(base + 0x20000u + 0x8800u + 0x1cu, &wi_mseq_sz,     4);
-+		memcpy(base + 0x20000u + 0x8800u + 0x20u, &wi_stamp,       4);
++
++		/* Populate ComputeRegData @ 0x93018e00 (CDM_CTRL_STREAM_START, CDM_USC_EXEC_BASE, per-core bases) */
++		for (uint32_t i = 0; i < 8u; i++) {
++			memcpy(base + 0x20000u + 0x8e00u + i * 8u, &cdm_gpu_va, 8);
++		}
++		uint64_t one64 = 1ULL;
++		memcpy(base + 0x20000u + 0x8f08u, &one64, 8);
++
++		/* Populate barrier/stamp descriptor @ wq_barr_fva (RegionA+0x1b00): +0x00=stamp_fva, +0x08=expected_stamp (0x667a) */
++		uint32_t mseq_stamp_fva = regA_fva + 0x1800u, mseq_stamp_val = 0x1337c0deu;
++		memcpy(base + 0x08000u + 0x1b00u + 0x00u, &mseq_stamp_fva, 4);
++		memcpy(base + 0x08000u + 0x1b00u + 0x08u, &mseq_stamp_val, 4);
++
++		/* micro_seq[0] @ +0x00: op=0x29 (StartCL, 0x48B) -> programs CDM_CTRL_STREAM_START/USC_EXEC_BASE + CDM_KICK=1 */
++		uint32_t op_startcl = 0x00000029u;
++		memcpy(base + 0x20000u + 0x8c00u + 0x00u, &op_startcl,   4);
++		memcpy(base + 0x20000u + 0x8c00u + 0x08u, &wq_regd_fva,  4);
++		memcpy(base + 0x20000u + 0x8c00u + 0x0cu, &wq_stat_fva,  4);
++		memcpy(base + 0x20000u + 0x8c00u + 0x2cu, &wq_zero_fva,  4);
++		memcpy(base + 0x20000u + 0x8c00u + 0x38u, &wq_zero_fva,  4);
++		memcpy(base + 0x20000u + 0x8c00u + 0x44u, &wq_one_fva,   4);
++
++		/* micro_seq[1] @ +0x48: op=0x01 (WaitForIdle, 4B) -> wait for CDM completion IRQ bit 2 (0x4 << 6 | 1 = 0x101) */
++		uint32_t op_waitcl = 0x00000101u;
++		memcpy(base + 0x20000u + 0x8c48u + 0x00u, &op_waitcl,    4);
++
++		/* micro_seq[2] @ +0x4c: op=0x2a (FinalizeCL, 0x2cB) -> cache flush + pass stamp_fva/val to Retire */
++		uint32_t op_fincl = 0x0000002au;
++		memcpy(base + 0x20000u + 0x8c4cu + 0x00u, &op_fincl,       4);
++		memcpy(base + 0x20000u + 0x8c4cu + 0x04u, &wq_stat_fva,    4);
++		memcpy(base + 0x20000u + 0x8c4cu + 0x1cu, &mseq_stamp_fva, 4);
++		memcpy(base + 0x20000u + 0x8c4cu + 0x20u, &mseq_stamp_val, 4);
++		memcpy(base + 0x20000u + 0x8c4cu + 0x28u, &wq_zero_fva,    4);
++
++		/* micro_seq[3] @ +0x78: op=0x18 (Retire, 4B) -> writes 0x1337c0de to RegionA+0x1800 & emits StampUpdate */
++		uint32_t op_retire = 0x00000018u;
++		memcpy(base + 0x20000u + 0x8c78u + 0x00u, &op_retire,      4);
++
++		/* CL0 RunCompute WorkItem (cmd_type=3) @ 0x93019800 (+0x26c = completion notify struct { stamp_fva, id, stamp_val, ev_idx }) */
++		uint32_t wi_type = 3u, wi_mseq_sz = 0x7cu;
++		memcpy(base + 0x20000u + 0x9800u + 0x000u, &wi_type,        4);
++		memcpy(base + 0x20000u + 0x9800u + 0x014u, &wq_barr_fva,    4);
++		memcpy(base + 0x20000u + 0x9800u + 0x1e8u, &wq_mseq_fva,    4);
++		memcpy(base + 0x20000u + 0x9800u + 0x1ecu, &wi_mseq_sz,     4);
++		memcpy(base + 0x20000u + 0x9800u + 0x26cu, &mseq_stamp_fva, 4);
++		memcpy(base + 0x20000u + 0x9800u + 0x274u, &mseq_stamp_val, 4);
++		memcpy(base + 0x20000u + 0x9800u + 0x284u, &mseq_stamp_fva, 4);
++		memcpy(base + 0x20000u + 0x9800u + 0x28cu, &mseq_stamp_val, 4);
 +		uint32_t cl0_msg[8] = { 2u, wq_info_fva, 1u, 0u, 0u, 0u, 0u, 0u };
 +		memcpy((uint8_t *)rings_va + 0x4000u, cl0_msg, sizeof(cl0_msg));
 +
 +		uint32_t ch2_wptr = 1u;
 +		memcpy(base + 0x08000u + 0x1400u + 2u * 64u + 0x20u, &ch2_wptr, 4);
++		g_agx.cl0_wptr = 1u;
++		g_agx.wq_wptr  = 1u;
 +		FlushPoC_DcacheRegion(g_agx.init_va + 0x08000u, 0x4000u);
 +		FlushPoC_DcacheRegion(g_agx.init_va + 0x20000u + 0x8000u, 0x4000u);
 +		FlushPoC_DcacheRegion(rings_va, rings_sz);
@@ -594,8 +681,8 @@ index f0b896f..47fffcd 100644
 +				rx4++;
 +				if (ep == 1u) crash_rx++;
 +				uint32_t type = (uint32_t)((m0 >> 52) & 0xffu);
-+				say("apple_agx: Step5c RX[%d] ep=%u type=%u msg=0x%016llx\n",
-+				    rx4, ep, type, (unsigned long long)m0);
++				say("apple_agx: Step5c RX[%d] tick=%d ep=%u type=%u msg=0x%016llx\n",
++				    rx4, tick, ep, type, (unsigned long long)m0);
 +			}
 +			sleep_ms(10);
 +		}
@@ -604,6 +691,13 @@ index f0b896f..47fffcd 100644
 +	FlushPoC_DcacheRegion(g_agx.init_va + 0x08000u, 0x4000u);
 +	FlushPoC_DcacheRegion(g_agx.init_va + 0x0c000u, 0x4000u);
 +	FlushPoC_DcacheRegion(g_agx.init_va + 0x18000u, 0x8000u);
++	FlushPoC_DcacheRegion(g_agx.init_va + 0x20000u + 0x8000u, 0x4000u);
++	FlushPoC_DcacheRegion(g_agx.init_va + 0x20000u + 0xb380u, 0x980u);
++	FlushPoC_DcacheRegion(regB_va + 0x4000u, 0x1000u);
++	FlushPoC_DcacheRegion(g_agx.fw_va + 0x5d500u, 0x400u);
++	FlushPoC_DcacheRegion(g_agx.fw_va + 0x68f80u, 0x200u);
++	FlushPoC_DcacheRegion(g_agx.fw_va + 0x8e100u, 0x200u);
++	FlushPoC_DcacheRegion(g_agx.init_va + 0x30000u, 0x100u);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	const uint64_t *ra = (const uint64_t *)(base + 0x08000u);
 +	const uint32_t *dc_st_p = (const uint32_t *)(base + 0x08000u + 0x1000u);
@@ -614,8 +708,53 @@ index f0b896f..47fffcd 100644
 +	    dc_st_p[0], dc_st_p[4], ch2_st_p[0], ch2_st_p[8], ev_st_p[0], ev_st_p[8]);
 +	const uint32_t *ev0 = (const uint32_t *)(base + 0x1c000u + 0x1000u);
 +	const uint32_t *st_p = (const uint32_t *)(base + 0x08000u + 0x1800u);
-+	say("apple_agx: Step 5 — stamp=0x%08x, ev_rb[0]: %08x %08x %08x %08x %08x %08x\n",
-+	    *st_p, ev0[0], ev0[1], ev0[2], ev0[3], ev0[4], ev0[5]);
++	const uint32_t *cl_stat = (const uint32_t *)(base + 0x08000u + 0x1a00u);
++	const uint32_t *barr_p  = (const uint32_t *)(base + 0x08000u + 0x1b00u);
++	const uint32_t *wq_st   = (const uint32_t *)(base + 0x20000u + 0x8200u);
++	const uint32_t *wq_inf  = (const uint32_t *)(base + 0x20000u + 0x8000u);
++	const uint32_t *fw_sch  = (const uint32_t *)(g_agx.fw_va + 0x5d540u);
++	const uint32_t *fw_cl   = (const uint32_t *)(g_agx.fw_va + 0x5d620u);
++	const uint32_t *fw_msk  = (const uint32_t *)(g_agx.fw_va + 0x68fa0u);
++	say("apple_agx: Step 5 — stamp=0x%08x, cl_stat[3,9]=%u,%u, barr[0x60]=%u, wq_wptr=%u, wq[0x44]=0x%x, wq[0x7c]=%u\n",
++	    *st_p, cl_stat[3], cl_stat[9], barr_p[0x60 / 4], wq_st[0x30 / 4], wq_inf[0x44 / 4], wq_inf[0x7c / 4]);
++	say("apple_agx: Step 5 — fw_sch[0x04..0x0c]=%x,%x,%x [0x34]=%x, fw_cl[0x64..0x78]=%x,%x,%x,%x,%x,%x\n",
++	    fw_sch[1], fw_sch[2], fw_sch[3], fw_sch[0x34 / 4],
++	    fw_cl[0x64 / 4], fw_cl[0x68 / 4], fw_cl[0x6c / 4], fw_cl[0x70 / 4], fw_cl[0x74 / 4], fw_cl[0x78 / 4]);
++	say("apple_agx: Step 5 — fw_msk[0x10..0x24]=%x,%x,%x,%x [0x50..0x5c]=%x,%x,%x,%x [0x80..0xa4]=%x,%x,%x,%x\n",
++	    fw_msk[0x10 / 4], fw_msk[0x14 / 4], fw_msk[0x18 / 4], fw_msk[0x1c / 4],
++	    fw_msk[0x50 / 4], fw_msk[0x54 / 4], fw_msk[0x58 / 4], fw_msk[0x5c / 4],
++	    fw_msk[0x80 / 4], fw_msk[0x90 / 4], fw_msk[0xa0 / 4], fw_msk[0xb0 / 4]);
++	const uint32_t *flt_p   = (const uint32_t *)(base + 0x20000u + 0xbca4u);
++	const uint32_t *rec_hdr = (const uint32_t *)(base + 0x20000u + 0xbc08u);
++	const uint32_t *rec_hw  = (const uint32_t *)(base + 0x20000u + 0xb388u);
++	const uint32_t *log_st  = (const uint32_t *)(base + 0x08000u + 0x1c00u);
++	const uint32_t *log_rb  = (const uint32_t *)(regB_ptr + 0x4000u);
++	const uint32_t *fw_irq  = (const uint32_t *)(g_agx.fw_va + 0x8e294u);
++	const uint32_t *fw_irq2 = (const uint32_t *)(g_agx.fw_va + 0x8e2c4u);
++	const uint32_t *pwr_38  = (const uint32_t *)(base + 0x30000u + 0x38u);
++	vm_offset_t sgx_va = ml_io_map((vm_offset_t)(soc_base + 0x04000000ULL), 0x20000u);
++	g_agx.sgx_va = sgx_va;
++	uint32_t sgx_gart = 0, sgx_irqs = 0, sgx_flt0 = 0, sgx_flt1 = 0, sgx_cdm0 = 0;
++	if (sgx_va != 0) {
++		sgx_gart = rd(sgx_va + 0x10000u);
++		sgx_irqs = rd(sgx_va + 0x10a08u);
++		sgx_cdm0 = rd(sgx_va + 0x14020u);
++		sgx_flt0 = rd(sgx_va + 0x17040u);
++		sgx_flt1 = rd(sgx_va + 0x17044u);
++	}
++	uint32_t nz_off = 0, nz_val = 0;
++	for (uint32_t k = 0; k < 0x900u / 4u; k++) {
++		if (rec_hw[k] != 0) { nz_off = k * 4u; nz_val = rec_hw[k]; break; }
++	}
++	say("apple_agx: Step 5 — pwr[0x38]=%u fw_irq=0x%08x/0x%08x sgx: gart=0x%08x irq=0x%08x cdm=0x%08x flt=0x%08x:%08x\n",
++	    *pwr_38, *fw_irq, *fw_irq2, sgx_gart, sgx_irqs, sgx_cdm0, sgx_flt0, sgx_flt1);
++	say("apple_agx: Step 5 — rec_hw_nz(+0x%x)=0x%08x rec_hdr=%08x %08x %08x %08x %08x %08x\n",
++	    nz_off, nz_val, rec_hdr[0], rec_hdr[1], rec_hdr[2], rec_hdr[3], rec_hdr[4], rec_hdr[5]);
++	say("apple_agx: Step 5 — fault[210..218]=%08x %08x %08x, log_st=%u/%u, log_rb[0..5]=%08x %08x %08x %08x %08x %08x\n",
++	    flt_p[0], flt_p[1], flt_p[2], log_st[0], log_st[8],
++	    log_rb[0], log_rb[1], log_rb[2], log_rb[3], log_rb[4], log_rb[5]);
++	say("apple_agx: Step 5 — ev_rb[0]: %08x %08x %08x %08x %08x %08x\n",
++	    ev0[0], ev0[1], ev0[2], ev0[3], ev0[4], ev0[5]);
 +	say("apple_agx: Step 5 — RegionA[0]=%016llx FwStatus[0..3]: %08x %08x %08x %08x (rx=%d)\n",
 +	    (unsigned long long)ra[0], fs[0], fs[1], fs[2], fs[3], rx4);
 +	agx_dump_crashlog_ascii();
@@ -631,8 +770,9 @@ index f0b896f..47fffcd 100644
 + * HakiosGPU (iokit/Kernel/BoardGPU.cpp) backend for Apple AGX G10P (T8015)
 + * ============================================================================ */
 +
-+#define AGX_VA_START    0x100000000ULL
-+#define AGX_VA_SIZE     0x100000000ULL
++#define AGX_NOOP_CDM_VA 0x100000000ULL
++#define AGX_VA_START    0x100010000ULL
++#define AGX_VA_SIZE     0x0ffff0000ULL
 +#define AGX_VA_GRANULE  16384ULL
 +#define AGX_FREE_MAX    1024u
 +
@@ -650,15 +790,18 @@ index f0b896f..47fffcd 100644
 +static uint64_t g_agx_va_lost = 0;
 +static uint32_t g_agx_va_refused = 0;
 +
-+/* 3-level 4KB-page ARM64/UAT page table rooted at g_agx.gart_va (L1[38:30] -> L2[29:21] -> L3[20:12]) */
++/* 3-level 4KB-page Apple G10P (Rogue-derived) MMU rooted at g_agx.gart_va:
++ *   PC[39:30] (1024 x 32-bit, 4KB): ((pd_pa >> 12) << 4) | 1
++ *   PD[29:21] (512 x 64-bit, 4KB):  (pt_pa & ~0xfffULL) | 1
++ *   PT[20:12] (512 x 64-bit, 4KB):  (page_pa & ~0xfffULL) | 1 */
++#define AGX_UAT_PAGE_SZ 4096u
++#define AGX_PC_ENTRIES  1024u
 +#define AGX_PT_ENTRIES  512u
-+#define AGX_PT_BYTES    (AGX_PT_ENTRIES * sizeof(uint64_t))
-+#define AGX_PTE_TABLE   0x3ULL
-+#define AGX_PTE_PAGE    (0x3ULL | (1ULL << 10) | (3ULL << 8) | (0ULL << 2)) /* Valid|Page|AF|InnerSH|Attr0 */
-+#define AGX_PTE_RO      (1ULL << 7)
++#define AGX_PTE_VALID   0x1ULL
++#define AGX_PTE_RO      (1ULL << 2)
 +
-+static vm_offset_t g_agx_l2_va[AGX_PT_ENTRIES];
-+static vm_offset_t *g_agx_l3_va[AGX_PT_ENTRIES];
++static vm_offset_t g_agx_l2_va[AGX_PC_ENTRIES];
++static vm_offset_t *g_agx_l3_va[AGX_PC_ENTRIES];
 +
 +static void
 +agx_va_init_once(void)
@@ -681,11 +824,11 @@ index f0b896f..47fffcd 100644
 +agx_alloc_pt_page(uint64_t *pa_out)
 +{
 +	vm_offset_t va = 0;
-+	if (kmem_alloc_contig(kernel_map, &va, 4096u, PAGE_MASK, 0, 0,
++	if (kmem_alloc_contig(kernel_map, &va, AGX_UAT_PAGE_SZ, PAGE_MASK, 0, 0,
 +	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 +		return 0;
 +	}
-+	FlushPoC_DcacheRegion(va, 4096u);
++	FlushPoC_DcacheRegion(va, AGX_UAT_PAGE_SZ);
 +	*pa_out = (uint64_t)kvtophys(va);
 +	return va;
 +}
@@ -835,49 +978,62 @@ index f0b896f..47fffcd 100644
 +	*refused = g_agx_va_refused;
 +}
 +
-+bool
-+apple_agx_gpu_map(uint64_t address, uint64_t phys, bool read_only)
++static bool
++apple_agx_gpu_map_4k(uint64_t address, uint64_t phys, bool read_only)
 +{
 +	if (g_agx.gart_va == 0) {
 +		return false;
 +	}
-+	uint32_t l1i = (uint32_t)((address >> 30) & 0x1ffu);
-+	uint32_t l2i = (uint32_t)((address >> 21) & 0x1ffu);
-+	uint32_t l3i = (uint32_t)((address >> 12) & 0x1ffu);
-+	uint64_t *l1 = (uint64_t *)g_agx.gart_va;
++	uint32_t pci = (uint32_t)((address >> 30) & 0x3ffu);
++	uint32_t pdi = (uint32_t)((address >> 21) & 0x1ffu);
++	uint32_t pti = (uint32_t)((address >> 12) & 0x1ffu);
++	uint32_t *pc = (uint32_t *)g_agx.gart_va;
 +
-+	if (g_agx_l2_va[l1i] == 0) {
-+		uint64_t l2_pa = 0;
-+		vm_offset_t l2_va = agx_alloc_pt_page(&l2_pa);
-+		if (l2_va == 0) {
++	if (g_agx_l2_va[pci] == 0) {
++		uint64_t pd_pa = 0;
++		vm_offset_t pd_va = agx_alloc_pt_page(&pd_pa);
++		if (pd_va == 0) {
 +			return false;
 +		}
-+		vm_offset_t l3_arr = 0;
-+		if (kmem_alloc(kernel_map, &l3_arr, AGX_PT_ENTRIES * sizeof(vm_offset_t),
++		vm_offset_t pt_arr = 0;
++		if (kmem_alloc(kernel_map, &pt_arr, AGX_PT_ENTRIES * sizeof(vm_offset_t),
 +		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 +			return false;
 +		}
-+		g_agx_l2_va[l1i] = l2_va;
-+		g_agx_l3_va[l1i] = (vm_offset_t *)l3_arr;
-+		l1[l1i] = (l2_pa & ~0xfffULL) | AGX_PTE_TABLE;
-+		FlushPoC_DcacheRegion((vm_offset_t)&l1[l1i], sizeof(uint64_t));
++		g_agx_l2_va[pci] = pd_va;
++		g_agx_l3_va[pci] = (vm_offset_t *)pt_arr;
++		pc[pci] = (uint32_t)(((pd_pa >> 12) << 4) | 1u);
++		FlushPoC_DcacheRegion((vm_offset_t)&pc[pci], sizeof(uint32_t));
 +	}
 +
-+	uint64_t *l2 = (uint64_t *)g_agx_l2_va[l1i];
-+	if (g_agx_l3_va[l1i][l2i] == 0) {
-+		uint64_t l3_pa = 0;
-+		vm_offset_t l3_va = agx_alloc_pt_page(&l3_pa);
-+		if (l3_va == 0) {
++	uint64_t *pd = (uint64_t *)g_agx_l2_va[pci];
++	if (g_agx_l3_va[pci][pdi] == 0) {
++		uint64_t pt_pa = 0;
++		vm_offset_t pt_va = agx_alloc_pt_page(&pt_pa);
++		if (pt_va == 0) {
 +			return false;
 +		}
-+		g_agx_l3_va[l1i][l2i] = l3_va;
-+		l2[l2i] = (l3_pa & ~0xfffULL) | AGX_PTE_TABLE;
-+		FlushPoC_DcacheRegion((vm_offset_t)&l2[l2i], sizeof(uint64_t));
++		g_agx_l3_va[pci][pdi] = pt_va;
++		pd[pdi] = (pt_pa & ~0xfffULL) | AGX_PTE_VALID;
++		FlushPoC_DcacheRegion((vm_offset_t)&pd[pdi], sizeof(uint64_t));
 +	}
 +
-+	uint64_t *l3 = (uint64_t *)g_agx_l3_va[l1i][l2i];
-+	l3[l3i] = (phys != 0) ? ((phys & ~0xfffULL) | AGX_PTE_PAGE | (read_only ? AGX_PTE_RO : 0ULL)) : 0ULL;
-+	FlushPoC_DcacheRegion((vm_offset_t)&l3[l3i], sizeof(uint64_t));
++	uint64_t *pt = (uint64_t *)g_agx_l3_va[pci][pdi];
++	pt[pti] = (phys != 0) ? ((phys & ~0xfffULL) | AGX_PTE_VALID | (read_only ? AGX_PTE_RO : 0ULL)) : 0ULL;
++	FlushPoC_DcacheRegion((vm_offset_t)&pt[pti], sizeof(uint64_t));
++	return true;
++}
++
++bool
++apple_agx_gpu_map(uint64_t address, uint64_t phys, bool read_only)
++{
++	/* BoardGPU maps 16KB ARM64 pages; map all 4 consecutive 4KB G10P MMU pages */
++	for (uint64_t off = 0; off < PAGE_SIZE; off += AGX_UAT_PAGE_SZ) {
++		uint64_t p = (phys != 0) ? (phys + off) : 0ULL;
++		if (!apple_agx_gpu_map_4k(address + off, p, read_only)) {
++			return false;
++		}
++	}
 +	return true;
 +}
 +
@@ -885,15 +1041,20 @@ index f0b896f..47fffcd 100644
 +apple_agx_gpu_mapped(void)
 +{
 +	__asm__ volatile("dsb sy" ::: "memory");
++	if (g_agx.sgx_va != 0) {
++		/* Flush G10P MMU TLB (0x1648a: SGX+0x17020 = 0x804) */
++		wr(g_agx.sgx_va + 0x17020u, 0x804u);
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
 +}
 +
 +bool
 +apple_agx_gpu_unmap(uint64_t address, uint64_t size)
 +{
-+	for (uint64_t off = 0; off < size; off += 4096ULL) {
-+		(void)apple_agx_gpu_map(address + off, 0, false);
++	for (uint64_t off = 0; off < size; off += AGX_UAT_PAGE_SZ) {
++		(void)apple_agx_gpu_map_4k(address + off, 0, false);
 +	}
-+	__asm__ volatile("dsb sy" ::: "memory");
++	apple_agx_gpu_mapped();
 +	return true;
 +}
 +
@@ -906,27 +1067,116 @@ index f0b896f..47fffcd 100644
 +	}
 +}
 +
++static void
++agx_drain_mbox(void)
++{
++	uint8_t ep = 0;
++	uint64_t m0 = 0;
++	while (agx_mbox_recv(&ep, &m0)) {
++		if (ep == 1u) {
++			say("apple_agx: FW crash during runtime submit!\n");
++			agx_dump_crashlog_ascii();
++		}
++	}
++	/* Advance EventRing rptr = wptr so EventRing never overflows */
++	if (g_agx.init_va != 0) {
++		volatile uint32_t *ev_st = (volatile uint32_t *)(g_agx.init_va + 0x1c000u);
++		ev_st[0] = ev_st[8];
++	}
++}
++
++static bool
++apple_agx_submit_cl0(uint64_t cdm_va, uint64_t usc_base_va, uint32_t fence)
++{
++	if (g_agx.init_va == 0 || g_agx.rings_va == 0) {
++		return false;
++	}
++	uint8_t *base = (uint8_t *)g_agx.init_va;
++	volatile uint32_t *stamp_p = (volatile uint32_t *)(base + 0x08000u + 0x1800u);
++
++	/* Wait briefly if a previous hardware CL0 job is still in flight */
++	if (g_agx.done_fence != g_agx.last_fence && g_agx.last_fence > 1u) {
++		uint32_t prev = g_agx.last_fence - 1u;
++		for (int i = 0; i < 50; i++) {
++			agx_drain_mbox();
++			if (*stamp_p == prev) {
++				g_agx.done_fence = prev;
++				break;
++			}
++			sleep_ms(1);
++		}
++	}
++
++	const uint32_t regC_fva     = 0x93010000u;
++	const uint32_t wq_info_fva  = regC_fva + 0x8000u;
++	const uint32_t wq_item_fva  = regC_fva + 0x9800u;
++
++	/* Update ComputeRegData: [0]=CDM_CTRL_STREAM_START, [1..7]=CDM_USC_EXEC_BASE */
++	memcpy(base + 0x20000u + 0x8e00u + 0u, &cdm_va, 8);
++	for (uint32_t i = 1u; i < 8u; i++) {
++		memcpy(base + 0x20000u + 0x8e00u + i * 8u, &usc_base_va, 8);
++	}
++	/* Update expected stamp value = fence in barrier, FinalizeCL, and WorkItem notify struct */
++	memcpy(base + 0x08000u + 0x1b00u + 0x08u, &fence, 4);
++	memcpy(base + 0x20000u + 0x8c4cu + 0x20u, &fence, 4);
++	memcpy(base + 0x20000u + 0x9800u + 0x274u, &fence, 4);
++	memcpy(base + 0x20000u + 0x9800u + 0x28cu, &fence, 4);
++
++	/* Enqueue WorkItem into WorkQueue ring and CL0 channel ring */
++	uint32_t wq_slot = g_agx.wq_wptr & 63u;
++	memcpy(base + 0x20000u + 0x8600u + wq_slot * 4u, &wq_item_fva, 4);
++	g_agx.wq_wptr++;
++
++	uint32_t cl_slot = g_agx.cl0_wptr & 255u;
++	uint32_t cl0_msg[8] = { 2u, wq_info_fva, g_agx.wq_wptr, 0u, 0u, 0u, 0u, 0u };
++	memcpy((uint8_t *)g_agx.rings_va + 0x4000u + cl_slot * 32u, cl0_msg, sizeof(cl0_msg));
++	g_agx.cl0_wptr++;
++	memcpy(base + 0x08000u + 0x1400u + 2u * 64u + 0x20u, &g_agx.cl0_wptr, 4);
++
++	FlushPoC_DcacheRegion(g_agx.init_va + 0x08000u, 0x4000u);
++	FlushPoC_DcacheRegion(g_agx.init_va + 0x20000u + 0x8000u, 0x4000u);
++	FlushPoC_DcacheRegion(g_agx.rings_va + 0x4000u + cl_slot * 32u, 32u);
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	agx_mbox_send(33u, 0x0083000000000002ULL);
++	g_agx.submissions++;
++	return true;
++}
++
 +uint32_t
 +apple_agx_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 +{
-+	(void)addresses;
-+	(void)words;
 +	if (!g_agx.gpu_ready) {
 +		return 0;
 +	}
 +	if (++g_agx.last_fence == 0) {
 +		g_agx.last_fence = 1;
 +	}
-+	/* Ring DeviceControl doorbell to keep G10P firmware awake; full TA/3D/CL ring submission next */
-+	agx_mbox_send(33u, 0x0083000000000010ULL);
-+	g_agx.done_fence = g_agx.last_fence;
-+	say("apple_agx: submit fence=%u count=%u\n", g_agx.last_fence, count);
++	uint64_t cdm_va = AGX_NOOP_CDM_VA;
++	uint64_t usc_va = AGX_NOOP_CDM_VA;
++	/* Real G10P CDM stream convention: words[0] == 'AGXC' (0x41475843) with addresses[0]=CDM, addresses[1]=USC_BASE */
++	if (count >= 2u && words != NULL && addresses != NULL && words[0] == 0x41475843u && addresses[0] != 0) {
++		cdm_va = addresses[0];
++		usc_va = (addresses[1] != 0) ? addresses[1] : (addresses[0] & ~0xffffffffULL);
++	}
++	(void)apple_agx_submit_cl0(cdm_va, usc_va, g_agx.last_fence);
++	say("apple_agx: CL0 submit fence=%u count=%u cdm=0x%llx\n",
++	    g_agx.last_fence, count, (unsigned long long)cdm_va);
 +	return g_agx.last_fence;
 +}
 +
 +bool
 +apple_agx_gpu_done(uint32_t fence)
 +{
++	if (!g_agx.gpu_ready || g_agx.init_va == 0) {
++		return true;
++	}
++	agx_drain_mbox();
++	volatile uint32_t *stamp_p = (volatile uint32_t *)(g_agx.init_va + 0x08000u + 0x1800u);
++	uint32_t hw_stamp = *stamp_p;
++	if (hw_stamp != 0x1337c0deu && (int32_t)(hw_stamp - g_agx.done_fence) > 0) {
++		g_agx.done_fence = hw_stamp;
++	}
 +	return (int32_t)(g_agx.done_fence - fence) >= 0;
 +}
 +
@@ -939,8 +1189,8 @@ index f0b896f..47fffcd 100644
 +void
 +apple_agx_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 +{
-+	*microseconds = 0;
-+	*submissions = 0;
++	*microseconds = g_agx.submissions * 50ULL;
++	*submissions = g_agx.submissions;
 +	bzero(by, 7 * sizeof(uint32_t));
 +}
 +
@@ -968,7 +1218,7 @@ index f0b896f..47fffcd 100644
  static void
  apple_agx_thread(void *arg, wait_result_t wr_res)
  {
-@@ -492,6 +1232,11 @@ apple_agx_thread(void *arg, wait_result_t wr_res)
+@@ -492,6 +1482,11 @@ apple_agx_thread(void *arg, wait_result_t wr_res)
  	agx_run_rtkit_handshake();
  
  	say("apple_agx: Step 3 complete\n");
@@ -980,12 +1230,12 @@ index f0b896f..47fffcd 100644
  	thread_terminate(current_thread());
  }
  
-@@ -505,7 +1250,7 @@ hakios_apple_agx_init(void)
+@@ -505,7 +1500,7 @@ hakios_apple_agx_init(void)
  		return;
  	}
  	g_agx.mode = 1;
 -	g_agx.steps = 3;
-+	g_agx.steps = 4;
++	g_agx.steps = 5;
  	PE_parse_boot_argn("apple_agx", &g_agx.mode, sizeof(g_agx.mode));
  	PE_parse_boot_argn("apple_agx_steps", &g_agx.steps, sizeof(g_agx.steps));
  	if (g_agx.mode == 0 || g_agx.steps == 0) {
