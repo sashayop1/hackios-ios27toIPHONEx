@@ -171,9 +171,40 @@ static bool lowerAgxBufferIntr(nir_builder* b, nir_intrinsic_instr* intr, void*)
         nir_instr_remove(&intr->instr);
         return true;
     }
+    case nir_intrinsic_load_shared:
+    case nir_intrinsic_store_shared: {
+        unsigned offIdx = (intr->intrinsic == nir_intrinsic_store_shared) ? 1u : 0u;
+        if (intr->src[offIdx].ssa->bit_size != 32) {
+            nir_src_rewrite(&intr->src[offIdx], nir_u2u32(b, intr->src[offIdx].ssa));
+            return true;
+        }
+        return false;
+    }
     default:
         return false;
     }
+}
+
+static bool widenAgxTexCoords32(nir_builder* b, nir_instr* instr, void*) {
+    if (instr->type != nir_instr_type_tex) return false;
+    nir_tex_instr* tex = nir_instr_as_tex(instr);
+    bool progress = false;
+    b->cursor = nir_before_instr(instr);
+    for (unsigned i = 0; i < tex->num_srcs; i++) {
+        if (tex->src[i].src_type == nir_tex_src_coord || tex->src[i].src_type == nir_tex_src_backend1) {
+            if (tex->src[i].src.ssa->bit_size != 32) {
+                bool isFloat = (tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms);
+                nir_def* w = isFloat ? nir_f2f32(b, tex->src[i].src.ssa) : nir_u2u32(b, tex->src[i].src.ssa);
+                nir_src_rewrite(&tex->src[i].src, w);
+                progress = true;
+            }
+            if (tex->src[i].src_type == nir_tex_src_coord) {
+                tex->src[i].src_type = nir_tex_src_backend1;
+                progress = true;
+            }
+        }
+    }
+    return progress;
 }
 
 static void logNirIntrinsics(nir_shader* nir, const char* tag) {
@@ -202,7 +233,9 @@ static void prepareAgxNir(nir_shader* nir) {
         nir_lower_compute_system_values(nir, nullptr);
     }
     nir_shader_intrinsics_pass(nir, lowerAgxBufferIntr, nir_metadata_control_flow, nullptr);
+    nir_shader_instructions_pass(nir, widenAgxTexCoords32, nir_metadata_control_flow, nullptr);
     agx_preprocess_nir(nir, nullptr);
+    nir_shader_instructions_pass(nir, widenAgxTexCoords32, nir_metadata_control_flow, nullptr);
     logNirIntrinsics(nir, nir->info.name ? nir->info.name : "shader");
 }
 
@@ -236,19 +269,23 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
     auto out = std::make_unique<CompiledKernel>();
     out->name = ainfo.entry_point ? ainfo.entry_point : (nir->info.name ? nir->info.name : "agx_kernel");
     out->resources = copyResources(ainfo);
-    const size_t nwords = (part.info.binary_size + 3u) / 4u;
-    out->words.resize(nwords, 0);
+    const uint32_t instrlen = std::max<uint32_t>(1u, (part.info.binary_size + 127u) / 128u);
+    out->words.resize(size_t(instrlen) * 32u, 0);
     if (part.binary && part.info.binary_size > 0) {
         memcpy(out->words.data(), part.binary, part.info.binary_size);
     }
     out->kernel.words = out->words.data();
     out->kernel.numWords = uint32_t(out->words.size());
+    out->kernel.instrlen = instrlen;
+    out->kernel.numwgConstRegid = kNoConstRegid;
+    out->kernel.driverParamsOffsetVec4 = -1;
     out->kernel.maxReg = int32_t(part.info.nr_gprs);
     out->kernel.name = out->name.c_str();
     out->kernel.localSize[0] = nir->info.workgroup_size[0];
     out->kernel.localSize[1] = nir->info.workgroup_size[1];
     out->kernel.localSize[2] = nir->info.workgroup_size[2];
-    out->kernel.localSizeVariable = nir->info.workgroup_size_variable || (nir->info.workgroup_size[0] == 0);
+    out->kernel.localSizeVariable = nir->info.workgroup_size_variable ||
+                                    (nir->info.workgroup_size[0] == 0 || nir->info.workgroup_size[1] == 0 || nir->info.workgroup_size[2] == 0);
     out->threadgroupBytes = part.info.local_size;
     fprintf(stderr, "agx_compiler: compiled compute '%s' -> %u bytes AGX ISA (gprs=%u, local=%u, res=%zu)\n",
             out->name.c_str(), part.info.binary_size, part.info.nr_gprs, part.info.local_size, out->resources.size());
@@ -291,14 +328,17 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
     out->name = ainfo.entry_point ? ainfo.entry_point : (nir->info.name ? nir->info.name : "agx_stage");
     out->resources = copyResources(ainfo);
     out->iboBase = iboBase;
-    const size_t nwords = (part.info.binary_size + 3u) / 4u;
-    out->words.resize(nwords, 0);
+    const uint32_t instrlen = std::max<uint32_t>(1u, (part.info.binary_size + 127u) / 128u);
+    out->words.resize(size_t(instrlen) * 32u, 0);
     if (part.binary && part.info.binary_size > 0) {
         memcpy(out->words.data(), part.binary, part.info.binary_size);
     }
     out->stage.kind = (nir->info.stage == MESA_SHADER_VERTEX) ? uint8_t(kStageVertex) : uint8_t(kStageFragment);
     out->stage.k.words = out->words.data();
     out->stage.k.numWords = uint32_t(out->words.size());
+    out->stage.k.instrlen = instrlen;
+    out->stage.k.numwgConstRegid = kNoConstRegid;
+    out->stage.k.driverParamsOffsetVec4 = -1;
     out->stage.k.maxReg = int32_t(part.info.nr_gprs);
     out->stage.k.name = out->name.c_str();
     fprintf(stderr, "agx_compiler: compiled stage=%d '%s' -> %u bytes AGX ISA (gprs=%u, res=%zu)\n",

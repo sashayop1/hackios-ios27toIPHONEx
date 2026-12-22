@@ -194,7 +194,7 @@ res_kload = cmd("kload", timeout=15.0)
 print(f"[+] kload response:\n{res_kload}")
 
 # 5. Set xargs
-boot_args = "-v debug=0x14e cpus=6 a11_ecpu_ps=3 a11_pcpu_ps=4 gpu=0 backlight=0 fb_filter=0 no_reboot=1 rd=md0 root_apfs=ublk0 exec_swap=fsck:/hakios/bin/true,seputil:/hakios/bin/seputil,init_data_protection:/hakios/bin/seputil,mount:/hakios/bin/mount,tzinit:/hakios/bin/tzinit amfi_get_out_of_my_way=1 cs_enforcement_disable=1 launchd_unsecure_cache=1"
+boot_args = "-v debug=0x14e cpus=6 a11_ecpu_ps=3 a11_pcpu_ps=4 gpu=1 metal=1 metal_all=1 backlight=0 fb_filter=0 no_reboot=1 rd=md0 root_apfs=ublk0 exec_swap=fsck:/hakios/bin/true,seputil:/hakios/bin/seputil,init_data_protection:/hakios/bin/seputil,mount:/hakios/bin/mount,tzinit:/hakios/bin/tzinit amfi_get_out_of_my_way=1 cs_enforcement_disable=1 launchd_unsecure_cache=1"
 print(f"[*] Setting boot arguments: {boot_args}")
 res_xargs = cmd(f"xargs {boot_args}")
 print(f"[+] xargs response:\n{res_xargs}")

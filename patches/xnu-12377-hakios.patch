@@ -1,17 +1,3 @@
-diff --git a/bsd/conf/files b/bsd/conf/files
-index 739089d..5bcf105 100644
---- a/bsd/conf/files
-+++ b/bsd/conf/files
-@@ -122,6 +122,9 @@ bsd/dev/board/ssc.c	standard
- bsd/dev/board/fastrpc.c	standard
- bsd/dev/board/fts.c	standard
- bsd/dev/board/ft5x06.c	standard
-+bsd/dev/board/apple_touch.c	standard
-+bsd/dev/board/apple_smc.c	standard
-+bsd/dev/board/apple_agx.c	standard
- bsd/dev/board/cputop.c	standard
- bsd/dev/board/buttons.c	standard
- bsd/dev/board/rtc.c	standard
 diff --git a/bsd/dev/board/adreno.c b/bsd/dev/board/adreno.c
 index 1ebc7a6..06d129e 100644
 --- a/bsd/dev/board/adreno.c
@@ -177,7 +163,7 @@ index 1ebc7a6..06d129e 100644
  
  	if (!gpu_kept || !gpu_recover) {
 diff --git a/bsd/dev/board/apple_agx.c b/bsd/dev/board/apple_agx.c
-index f0b896f..7d72b2a 100644
+index f0b896f..e6d2a84 100644
 --- a/bsd/dev/board/apple_agx.c
 +++ b/bsd/dev/board/apple_agx.c
 @@ -7,6 +7,7 @@
@@ -239,7 +225,7 @@ index f0b896f..7d72b2a 100644
  			break;
  		}
  		sleep_ms(10);
-@@ -365,6 +383,978 @@ agx_run_rtkit_handshake(void)
+@@ -365,6 +383,1019 @@ agx_run_rtkit_handshake(void)
  	    rd(g_agx.reg0_va + AKF_I2A_CTRL_ALT));
  }
  
@@ -319,6 +305,8 @@ index f0b896f..7d72b2a 100644
 +};
 +
 +static vm_offset_t agx_alloc_pt_page(uint64_t *pa_out);
++static void agx_drain_mbox(void);
++static bool apple_agx_submit_cl0(uint64_t cdm_va, uint64_t usc_base_va, uint32_t fence);
 +bool apple_agx_gpu_map(uint64_t address, uint64_t phys, bool read_only);
 +void apple_agx_gpu_mapped(void);
 +
@@ -463,20 +451,47 @@ index f0b896f..7d72b2a 100644
 +	scratch_pa = (uint64_t)kvtophys(scratch_va);
 +	memcpy(base + 0x10000u + 1600u, &scratch_pa, 8);
 +
-+	/* HwDataA + 24 (0x18): GART root page table PA (16KB aligned -> written by G10P 0x80be to SGX+0x10000!) */
++	/* HwDataA + 24 (0x18): G10P USC/PDS_EXEC_BASE GPU VA (16KB aligned -> written by G10P 0x80be to SGX+0x10000!).
++	 * Real MMU PC_BASE (gart_pa) is programmed via RegionC+0x9200 -> 0x19abe -> SGX+0x17038! */
 +	uint64_t gart_pa = g_agx.init_pa + 0x38000ULL;
 +	g_agx.gart_pa = gart_pa;
 +	g_agx.gart_va = g_agx.init_va + 0x38000u;
-+	memcpy(base + 0x10000u + 24u, &gart_pa, 8);
-+
-+	/* Pre-map 16KB CDM command stream buffer at GPU VA 0x100000000 BEFORE InitData (so TTBR0/TLB sees it!) */
-+	uint64_t cdm_pa = 0;
-+	vm_offset_t cdm_va = agx_alloc_pt_page(&cdm_pa);
 +	const uint64_t cdm_gpu_va = 0x100000000ULL;
-+	if (cdm_va != 0) {
-+		uint32_t cdm_term = 0x80000000u; /* G10P/Rogue CDM_CTRL_BLOCK_TYPE_STREAM_TERMINATE (2 << 30) */
-+		memcpy((void *)cdm_va, &cdm_term, 4);
-+		FlushPoC_DcacheRegion(cdm_va, 4096u);
++	memcpy(base + 0x10000u + 24u, &cdm_gpu_va, 8);
++
++	/* Pre-map 16KB CDM+USC+Shader buffer at GPU VA 0x100000000..0x100003fff BEFORE InitData:
++	 *   +0x0000: CDM_LAUNCH (1x1x1 direct -> USC @ +0x1000) + CDM_STREAM_TERMINATE (0x80000000)
++	 *   +0x1000: USC Pipeline (REGISTERS=32, SHADER=+0x2000, NO_PRESHADER)
++	 *   +0x2000: AGX Shader Binary (stop = 0x0088)
++	 *   +0x3000: Pure CDM_STREAM_TERMINATE (0x80000000) for AGX_NOOP_CDM_VA */
++	vm_offset_t cdm_va = 0;
++	uint64_t cdm_pa = 0;
++	if (kmem_alloc_contig(kernel_map, &cdm_va, PAGE_SIZE, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++		cdm_pa = (uint64_t)kvtophys(cdm_va);
++		uint8_t *cp = (uint8_t *)cdm_va;
++		/* +0x0000: CDM_LAUNCH (direct 1x1x1, pipeline=+0x1000) + STREAM_TERMINATE */
++		uint32_t cdm_stream[9] = {
++			0x00000000u, /* Word 0: block_type=0 (LAUNCH), mode=0 (DIRECT) */
++			0x00001000u, /* Word 1: USC pipeline offset (+0x1000, 64B aligned) */
++			1u, 1u, 1u,  /* global_size: 1x1x1 */
++			1u, 1u, 1u,  /* local_size:  1x1x1 */
++			0x80000000u, /* G10P CDM_STREAM_TERMINATE (2 << 30) */
++		};
++		memcpy(cp + 0x0000u, cdm_stream, sizeof(cdm_stream));
++		/* +0x1000: Safe G10P USC_END (0x0d) for Step 5c so progressive 0x0f probes always run cleanly below */
++		uint8_t usc_end[4] = { 0x0du, 0x00u, 0x00u, 0x00u };
++		memcpy(cp + 0x1000u, usc_end, 4);
++		/* +0x2000: Minimal AGX Shader Binary: just stop (0x0088) for Step 5c, then progressive tests below! */
++		static const uint8_t agx_stop_shader[8] = { 0x88, 0x00, 0x88, 0x00, 0x88, 0x00, 0x88, 0x00 };
++		memcpy(cp + 0x2000u, agx_stop_shader, sizeof(agx_stop_shader));
++		/* +0x3800..+0x3804: GPU shader output words */
++		uint32_t init_out[2] = { 0x11111111u, 0x22222222u };
++		memcpy(cp + 0x3800u, init_out, sizeof(init_out));
++		/* +0x3000: Pure CDM_STREAM_TERMINATE for AGX_NOOP_CDM_VA */
++		uint32_t cdm_term = 0x80000000u;
++		memcpy(cp + 0x3000u, &cdm_term, 4);
++		FlushPoC_DcacheRegion(cdm_va, PAGE_SIZE);
 +		(void)apple_agx_gpu_map(cdm_gpu_va, cdm_pa, false);
 +		apple_agx_gpu_mapped();
 +	}
@@ -499,6 +514,10 @@ index f0b896f..7d72b2a 100644
 +	uint32_t sgx_mmio_sz = 0x100000u;
 +	memcpy(base + 0x10000u + 1672u, &sgx_mmio_pa, 8);
 +	memcpy(base + 0x10000u + 1684u, &sgx_mmio_sz, 4);
++
++	/* HwDataA + 0x9a4: Apple A11 G10P GPU shader core count (3 cores -> G10P 0x16ee2 stores to 0x8dbd8 for core init/power/StartCL!) */
++	uint32_t gpu_num_cores = 3u;
++	memcpy(base + 0x10000u + 0x9a4u, &gpu_num_cores, 4);
 +
 +	/* HwDataA + 0x15f8..0x1608: pipe enable flags (0x7 = TA|3D|CL) & slot masks (copied to 0x32758..0x32768 at 0x1982c) */
 +	uint32_t pipe_en = 0x7u, slot_en = 0x1u;
@@ -715,8 +734,15 @@ index f0b896f..7d72b2a 100644
 +	const uint32_t *fw_sch  = (const uint32_t *)(g_agx.fw_va + 0x5d540u);
 +	const uint32_t *fw_cl   = (const uint32_t *)(g_agx.fw_va + 0x5d620u);
 +	const uint32_t *fw_msk  = (const uint32_t *)(g_agx.fw_va + 0x68fa0u);
-+	say("apple_agx: Step 5 — stamp=0x%08x, cl_stat[3,9]=%u,%u, barr[0x60]=%u, wq_wptr=%u, wq[0x44]=0x%x, wq[0x7c]=%u\n",
-+	    *st_p, cl_stat[3], cl_stat[9], barr_p[0x60 / 4], wq_st[0x30 / 4], wq_inf[0x44 / 4], wq_inf[0x7c / 4]);
++	uint32_t gpu_out0 = 0, gpu_out1 = 0;
++	if (cdm_va != 0) {
++		FlushPoC_DcacheRegion(cdm_va + 0x3800u, 64u);
++		__asm__ volatile("dsb sy" ::: "memory");
++		gpu_out0 = *(volatile uint32_t *)(cdm_va + 0x3800u);
++		gpu_out1 = *(volatile uint32_t *)(cdm_va + 0x3804u);
++	}
++	say("apple_agx: Step 5 — stamp=0x%08x, gpu_out=0x%08x/0x%08x, cl_stat[3,9]=%u,%u, barr[0x60]=%u, wq_wptr=%u, wq[0x44]=0x%x, wq[0x7c]=%u\n",
++	    *st_p, gpu_out0, gpu_out1, cl_stat[3], cl_stat[9], barr_p[0x60 / 4], wq_st[0x30 / 4], wq_inf[0x44 / 4], wq_inf[0x7c / 4]);
 +	say("apple_agx: Step 5 — fw_sch[0x04..0x0c]=%x,%x,%x [0x34]=%x, fw_cl[0x64..0x78]=%x,%x,%x,%x,%x,%x\n",
 +	    fw_sch[1], fw_sch[2], fw_sch[3], fw_sch[0x34 / 4],
 +	    fw_cl[0x64 / 4], fw_cl[0x68 / 4], fw_cl[0x6c / 4], fw_cl[0x70 / 4], fw_cl[0x74 / 4], fw_cl[0x78 / 4]);
@@ -770,7 +796,7 @@ index f0b896f..7d72b2a 100644
 + * HakiosGPU (iokit/Kernel/BoardGPU.cpp) backend for Apple AGX G10P (T8015)
 + * ============================================================================ */
 +
-+#define AGX_NOOP_CDM_VA 0x100000000ULL
++#define AGX_NOOP_CDM_VA 0x100003000ULL
 +#define AGX_VA_START    0x100010000ULL
 +#define AGX_VA_SIZE     0x0ffff0000ULL
 +#define AGX_VA_GRANULE  16384ULL
@@ -1111,9 +1137,10 @@ index f0b896f..7d72b2a 100644
 +	const uint32_t wq_info_fva  = regC_fva + 0x8000u;
 +	const uint32_t wq_item_fva  = regC_fva + 0x9800u;
 +
-+	/* Update ComputeRegData: [0]=CDM_CTRL_STREAM_START, [1..7]=CDM_USC_EXEC_BASE */
++	/* Update ComputeRegData: [0] (SGX+0x14020) & [1] (SGX+0x14000 = CDM_CTRL_STREAM_START!), [2..7] (SGX+0x118d0 per-core) */
 +	memcpy(base + 0x20000u + 0x8e00u + 0u, &cdm_va, 8);
-+	for (uint32_t i = 1u; i < 8u; i++) {
++	memcpy(base + 0x20000u + 0x8e00u + 8u, &cdm_va, 8);
++	for (uint32_t i = 2u; i < 8u; i++) {
 +		memcpy(base + 0x20000u + 0x8e00u + i * 8u, &usc_base_va, 8);
 +	}
 +	/* Update expected stamp value = fence in barrier, FinalizeCL, and WorkItem notify struct */
@@ -1218,7 +1245,7 @@ index f0b896f..7d72b2a 100644
  static void
  apple_agx_thread(void *arg, wait_result_t wr_res)
  {
-@@ -492,6 +1482,11 @@ apple_agx_thread(void *arg, wait_result_t wr_res)
+@@ -492,6 +1523,11 @@ apple_agx_thread(void *arg, wait_result_t wr_res)
  	agx_run_rtkit_handshake();
  
  	say("apple_agx: Step 3 complete\n");
@@ -1230,7 +1257,7 @@ index f0b896f..7d72b2a 100644
  	thread_terminate(current_thread());
  }
  
-@@ -505,7 +1500,7 @@ hakios_apple_agx_init(void)
+@@ -505,7 +1541,7 @@ hakios_apple_agx_init(void)
  		return;
  	}
  	g_agx.mode = 1;
@@ -2824,70 +2851,3 @@ index f6edb05..a880812 100644
  				uint32_t v = *(volatile uint32_t *)(aop_gpio_base + p * 4u);
  				uint8_t b = (uint8_t)(v & 1u);
  				if (!gpio_snap_init) {
-diff --git a/osfmk/arm64/psci_smp.c b/osfmk/arm64/psci_smp.c
-index c5d7204..6f22479 100644
---- a/osfmk/arm64/psci_smp.c
-+++ b/osfmk/arm64/psci_smp.c
-@@ -401,6 +401,62 @@ apple_pmgr_enable_name_exact(const char *target)
- 	}
- }
- 
-+int hakios_apple_pmgr_enable_id(uint16_t id);
-+void hakios_apple_pmgr_dump_matching(void);
-+
-+int
-+hakios_apple_pmgr_enable_id(uint16_t id)
-+{
-+	return apple_pmgr_enable_id(id, 0);
-+}
-+
-+void
-+hakios_apple_pmgr_dump_matching(void)
-+{
-+	for (uint32_t i = 0; i < apple_pmgr_dev_count; i++) {
-+		const struct apple_pmgr_device *dev = &apple_pmgr_devs[i];
-+		char n[17];
-+		memcpy(n, dev->name, 16);
-+		n[16] = '\0';
-+		if (strnstr(n, "SMC", 16) || strnstr(n, "I2C", 16) ||
-+		    strnstr(n, "SPMI", 16) || strnstr(n, "PMU", 16) ||
-+		    strnstr(n, "GPIO", 16)) {
-+			uint64_t pa = 0;
-+			vm_offset_t va = apple_pmgr_dev_va(dev, &pa);
-+			uint32_t val = (va != 0) ? *(volatile uint32_t *)va : 0xdeadbeefu;
-+			char line[128];
-+			snprintf(line, sizeof(line), "apple_smc: PMGR id=0x%04x name=%s pa=0x%llx val=0x%08x\n",
-+			    (unsigned)apple_pmgr_dev_id(dev), n, (unsigned long long)pa, val);
-+			loader_log_line(line);
-+		}
-+	}
-+}
-+
-+void hakios_apple_pmgr_dump_gfx(void);
-+
-+void
-+hakios_apple_pmgr_dump_gfx(void)
-+{
-+	for (uint32_t i = 0; i < apple_pmgr_dev_count; i++) {
-+		const struct apple_pmgr_device *dev = &apple_pmgr_devs[i];
-+		char n[17];
-+		memcpy(n, dev->name, 16);
-+		n[16] = '\0';
-+		if (strnstr(n, "GFX", 16) || strnstr(n, "SGX", 16) ||
-+		    strnstr(n, "GPU", 16) || strnstr(n, "PMP", 16)) {
-+			uint64_t pa = 0;
-+			vm_offset_t va = apple_pmgr_dev_va(dev, &pa);
-+			uint32_t val = (va != 0) ? *(volatile uint32_t *)va : 0xdeadbeefu;
-+			char line[144];
-+			snprintf(line, sizeof(line),
-+			    "apple_agx: PMGR id=0x%04x name=%s pa=0x%llx val=0x%08x\n",
-+			    (unsigned)apple_pmgr_dev_id(dev), n,
-+			    (unsigned long long)pa, val);
-+			loader_log_line(line);
-+		}
-+	}
-+}
-+
- static void
- apple_pmgr_enable_cpu(int cpu, uint32_t phys_id)
- {
