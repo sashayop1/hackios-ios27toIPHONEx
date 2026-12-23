@@ -165,6 +165,14 @@ static bool lowerAgxBufferIntr(nir_builder* b, nir_intrinsic_instr* intr, void*)
         nir_instr_remove(&intr->instr);
         return true;
     }
+    case nir_intrinsic_load_base_instance:
+    case nir_intrinsic_load_base_vertex:
+    case nir_intrinsic_load_first_vertex:
+    case nir_intrinsic_load_draw_id: {
+        nir_def_rewrite_uses(&intr->def, nir_imm_intN_t(b, 0, intr->def.bit_size));
+        nir_instr_remove(&intr->instr);
+        return true;
+    }
     case nir_intrinsic_load_num_workgroups: {
         nir_def* v = nir_load_preamble(b, intr->def.num_components, intr->def.bit_size, .base = 128u);
         nir_def_rewrite_uses(&intr->def, v);
@@ -180,6 +188,76 @@ static bool lowerAgxBufferIntr(nir_builder* b, nir_intrinsic_instr* intr, void*)
         }
         return false;
     }
+    case nir_intrinsic_demote: {
+        nir_sample_mask_agx(b, nir_imm_intN_t(b, 0xffff, 16), nir_imm_intN_t(b, 0, 16));
+        nir_instr_remove(&intr->instr);
+        return true;
+    }
+    case nir_intrinsic_demote_if: {
+        nir_def* mask = nir_bcsel(b, intr->src[0].ssa, nir_imm_intN_t(b, 0xffff, 16), nir_imm_intN_t(b, 0, 16));
+        nir_sample_mask_agx(b, mask, nir_imm_intN_t(b, 0, 16));
+        nir_instr_remove(&intr->instr);
+        return true;
+    }
+    case nir_intrinsic_load_output: {
+        if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+            nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+            unsigned rt = (sem.location >= FRAG_RESULT_DATA0) ? (sem.location - FRAG_RESULT_DATA0) : 0u;
+            nir_def* v = nir_load_local_pixel_agx(b, intr->def.num_components, 16,
+                                                  nir_imm_intN_t(b, 0xffff, 16),
+                                                  .base = static_cast<int>(rt * 8u),
+                                                  .format = PIPE_FORMAT_R16_FLOAT);
+            if (intr->def.bit_size == 32) v = nir_f2f32(b, v);
+            nir_def_rewrite_uses(&intr->def, v);
+            nir_instr_remove(&intr->instr);
+            return true;
+        }
+        return false;
+    }
+    case nir_intrinsic_load_frag_coord: {
+        nir_def* pc = nir_u2u32(b, nir_load_pixel_coord(b));
+        nir_def* x = nir_fadd_imm(b, nir_u2f32(b, nir_channel(b, pc, 0)), 0.5);
+        nir_def* y = nir_fadd_imm(b, nir_u2f32(b, nir_channel(b, pc, 1)), 0.5);
+        nir_def* z = nir_load_frag_coord_zw(b, .component = 2);
+        nir_def* w = nir_load_frag_coord_zw(b, .component = 3);
+        nir_def* v = nir_vec4(b, x, y, z, w);
+        if (intr->def.bit_size == 16) v = nir_f2f16(b, v);
+        nir_def_rewrite_uses(&intr->def, v);
+        nir_instr_remove(&intr->instr);
+        return true;
+    }
+    case nir_intrinsic_load_point_coord: {
+        nir_def* v = nir_imm_vec2(b, 0.5f, 0.5f);
+        if (intr->def.bit_size == 16) v = nir_f2f16(b, v);
+        nir_def_rewrite_uses(&intr->def, v);
+        nir_instr_remove(&intr->instr);
+        return true;
+    }
+    case nir_intrinsic_store_output: {
+        nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+        nir_def* val = intr->src[0].ssa;
+        if (b->shader->info.stage == MESA_SHADER_VERTEX) {
+            unsigned slot = (sem.location == VARYING_SLOT_POS) ? 0u :
+                            (4u + (sem.location >= VARYING_SLOT_VAR0 ? (sem.location - VARYING_SLOT_VAR0) * 4u : 0u));
+            unsigned comp = nir_intrinsic_component(intr);
+            nir_def* idx = nir_imm_intN_t(b, slot + comp, 16);
+            if (val->bit_size == 16) val = nir_f2f32(b, val);
+            nir_store_uvs_agx(b, val, idx);
+            nir_instr_remove(&intr->instr);
+            return true;
+        } else if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+            if (val->bit_size == 32 && val->num_components <= 4) {
+                val = nir_f2f16(b, val);
+            }
+            unsigned rt = (sem.location >= FRAG_RESULT_DATA0) ? (sem.location - FRAG_RESULT_DATA0) : 0u;
+            nir_store_local_pixel_agx(b, val, nir_imm_intN_t(b, 0xffff, 16), nir_undef(b, 2, 16),
+                                      .base = static_cast<int>(rt * 8u), .write_mask = nir_intrinsic_write_mask(intr),
+                                      .format = PIPE_FORMAT_R16_FLOAT);
+            nir_instr_remove(&intr->instr);
+            return true;
+        }
+        return false;
+    }
     default:
         return false;
     }
@@ -188,20 +266,44 @@ static bool lowerAgxBufferIntr(nir_builder* b, nir_intrinsic_instr* intr, void*)
 static bool widenAgxTexCoords32(nir_builder* b, nir_instr* instr, void*) {
     if (instr->type != nir_instr_type_tex) return false;
     nir_tex_instr* tex = nir_instr_as_tex(instr);
-    bool progress = false;
     b->cursor = nir_before_instr(instr);
-    for (unsigned i = 0; i < tex->num_srcs; i++) {
-        if (tex->src[i].src_type == nir_tex_src_coord || tex->src[i].src_type == nir_tex_src_backend1) {
+    if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels || tex->op == nir_texop_texture_samples) {
+        nir_def* v = nir_imm_intN_t(b, 1, tex->def.bit_size);
+        if (tex->def.num_components > 1) {
+            nir_def* comps[4] = { v, v, v, v };
+            v = nir_vec(b, comps, tex->def.num_components);
+        }
+        nir_def_rewrite_uses(&tex->def, v);
+        nir_instr_remove(instr);
+        return true;
+    }
+    bool progress = false;
+    if (tex->op == nir_texop_txf_ms) {
+        tex->op = nir_texop_txf;
+        progress = true;
+    }
+    for (int i = int(tex->num_srcs) - 1; i >= 0; i--) {
+        nir_tex_src_type st = tex->src[i].src_type;
+        if (st == nir_tex_src_coord || st == nir_tex_src_backend1) {
             if (tex->src[i].src.ssa->bit_size != 32) {
                 bool isFloat = (tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms);
                 nir_def* w = isFloat ? nir_f2f32(b, tex->src[i].src.ssa) : nir_u2u32(b, tex->src[i].src.ssa);
                 nir_src_rewrite(&tex->src[i].src, w);
                 progress = true;
             }
-            if (tex->src[i].src_type == nir_tex_src_coord) {
+            if (st == nir_tex_src_coord) {
                 tex->src[i].src_type = nir_tex_src_backend1;
                 progress = true;
             }
+        } else if (st == nir_tex_src_lod || st == nir_tex_src_bias || st == nir_tex_src_min_lod ||
+                   st == nir_tex_src_ddx || st == nir_tex_src_ddy ||
+                   st == nir_tex_src_backend2 ||
+                   st == nir_tex_src_texture_offset || st == nir_tex_src_sampler_offset ||
+                   st == nir_tex_src_texture_handle || st == nir_tex_src_sampler_handle) {
+            /* Supported directly by agx_emit_tex */
+        } else {
+            nir_tex_instr_remove_src(tex, unsigned(i));
+            progress = true;
         }
     }
     return progress;
@@ -212,9 +314,13 @@ static void logNirIntrinsics(nir_shader* nir, const char* tag) {
     if (!impl) return;
     fprintf(stderr, "agx_compiler[%s]: intrinsics:", tag);
     uint64_t seen[16] = {};
+    unsigned nDeref = 0, nCall = 0, nTex = 0;
     nir_foreach_block(block, impl) {
         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_intrinsic) {
+            if (instr->type == nir_instr_type_deref) nDeref++;
+            else if (instr->type == nir_instr_type_call) nCall++;
+            else if (instr->type == nir_instr_type_tex) nTex++;
+            else if (instr->type == nir_instr_type_intrinsic) {
                 unsigned op = nir_instr_as_intrinsic(instr)->intrinsic;
                 if (op < 1024 && !(seen[op / 64] & (1ULL << (op % 64)))) {
                     seen[op / 64] |= (1ULL << (op % 64));
@@ -223,19 +329,49 @@ static void logNirIntrinsics(nir_shader* nir, const char* tag) {
             }
         }
     }
-    fprintf(stderr, "\n");
+    fprintf(stderr, " (deref=%u call=%u tex=%u)\n", nDeref, nCall, nTex);
     fflush(stderr);
 }
 
+static int agxTypeSizeVec4(const struct glsl_type* type, bool bindless) {
+    (void)bindless;
+    return glsl_count_attribute_slots(type, false);
+}
+
 static void prepareAgxNir(nir_shader* nir) {
+    static bool glslInited = false;
+    if (!glslInited) {
+        glsl_type_singleton_init_or_ref();
+        glslInited = true;
+    }
+    nir_inline_functions(nir);
+    nir_remove_non_entrypoints(nir);
     nir_lower_system_values(nir);
     if (nir->info.stage == MESA_SHADER_COMPUTE) {
         nir_lower_compute_system_values(nir, nullptr);
+    } else if (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_FRAGMENT) {
+        nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs, nir->info.stage);
+        nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs, nir->info.stage);
+        nir_lower_io(nir, nir_var_shader_in | nir_var_shader_out, agxTypeSizeVec4,
+                     (nir_lower_io_options)(nir_lower_io_lower_64bit_to_32 |
+                                            nir_lower_io_use_interpolated_input_intrinsics));
+        if (nir->info.stage == MESA_SHADER_VERTEX) {
+            nir_lower_io_to_scalar(nir, nir_var_shader_out, nullptr, nullptr);
+        }
     }
     nir_shader_intrinsics_pass(nir, lowerAgxBufferIntr, nir_metadata_control_flow, nullptr);
     nir_shader_instructions_pass(nir, widenAgxTexCoords32, nir_metadata_control_flow, nullptr);
+    nir_lower_scratch_to_var(nir);
+    nir_lower_indirect_derefs(nir, nir_var_function_temp, ~0u);
+    nir_lower_vars_to_ssa(nir);
+    nir_opt_dce(nir);
+    nir_remove_dead_derefs(nir);
     agx_preprocess_nir(nir, nullptr);
     nir_shader_instructions_pass(nir, widenAgxTexCoords32, nir_metadata_control_flow, nullptr);
+    nir_lower_indirect_derefs(nir, nir_var_function_temp, ~0u);
+    nir_lower_vars_to_ssa(nir);
+    nir_opt_dce(nir);
+    nir_remove_dead_derefs(nir);
     logNirIntrinsics(nir, nir->info.name ? nir->info.name : "shader");
 }
 
