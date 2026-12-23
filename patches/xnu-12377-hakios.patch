@@ -177,7 +177,7 @@ index 1ebc7a6..06d129e 100644
  
  	if (!gpu_kept || !gpu_recover) {
 diff --git a/bsd/dev/board/apple_agx.c b/bsd/dev/board/apple_agx.c
-index f0b896f..f26775b 100644
+index f0b896f..6abf551 100644
 --- a/bsd/dev/board/apple_agx.c
 +++ b/bsd/dev/board/apple_agx.c
 @@ -7,6 +7,7 @@
@@ -239,7 +239,7 @@ index f0b896f..f26775b 100644
  			break;
  		}
  		sleep_ms(10);
-@@ -365,6 +383,1068 @@ agx_run_rtkit_handshake(void)
+@@ -365,6 +383,1096 @@ agx_run_rtkit_handshake(void)
  	    rd(g_agx.reg0_va + AKF_I2A_CTRL_ALT));
  }
  
@@ -1233,6 +1233,26 @@ index f0b896f..f26775b 100644
 +	return true;
 +}
 +
++static uint64_t
++agx_gpu_va_to_pa(uint64_t va)
++{
++	if (g_agx.gart_va == 0) {
++		return 0;
++	}
++	uint32_t pci = (uint32_t)((va >> 30) & 0x3ffu);
++	uint32_t pdi = (uint32_t)((va >> 21) & 0x1ffu);
++	uint32_t pti = (uint32_t)((va >> 12) & 0x1ffu);
++	if (g_agx_l3_va[pci] == NULL || g_agx_l3_va[pci][pdi] == 0) {
++		return 0;
++	}
++	uint64_t *pt = (uint64_t *)g_agx_l3_va[pci][pdi];
++	uint64_t pte = pt[pti];
++	if ((pte & AGX_PTE_VALID) == 0) {
++		return 0;
++	}
++	return (pte & ~0xfffULL) | (va & 0xfffULL);
++}
++
 +uint32_t
 +apple_agx_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 +{
@@ -1243,11 +1263,19 @@ index f0b896f..f26775b 100644
 +		g_agx.last_fence = 1;
 +	}
 +	uint64_t cdm_va = AGX_NOOP_CDM_VA;
-+	uint64_t usc_va = AGX_NOOP_CDM_VA;
-+	/* Real G10P CDM stream convention: words[0] == 'AGXC' (0x41475843) with addresses[0]=CDM, addresses[1]=USC_BASE */
-+	if (count >= 2u && words != NULL && addresses != NULL && words[0] == 0x41475843u && addresses[0] != 0) {
-+		cdm_va = addresses[0];
-+		usc_va = (addresses[1] != 0) ? addresses[1] : (addresses[0] & ~0xffffffffULL);
++	uint64_t usc_va = 0x100000000ULL;
++	/* Real G10P CDM stream convention: command BO starts with 16-byte header
++	 * { 'AGXC' (0x41475843), flags, cdm_byte_offset, reserved } */
++	if (count >= 1u && addresses != NULL && addresses[0] != 0) {
++		uint64_t pa = agx_gpu_va_to_pa(addresses[0]);
++		if (pa != 0 && ml_phys_read_word(pa) == 0x41475843u) {
++			uint32_t off = ml_phys_read_word(pa + 8u);
++			if (off < 16u || off >= 4096u) {
++				off = 16u;
++			}
++			cdm_va = addresses[0] + off;
++			usc_va = 0x100000000ULL;
++		}
 +	}
 +	(void)apple_agx_submit_cl0(cdm_va, usc_va, g_agx.last_fence);
 +	say("apple_agx: CL0 submit fence=%u count=%u cdm=0x%llx\n",
@@ -1308,7 +1336,7 @@ index f0b896f..f26775b 100644
  static void
  apple_agx_thread(void *arg, wait_result_t wr_res)
  {
-@@ -492,6 +1572,11 @@ apple_agx_thread(void *arg, wait_result_t wr_res)
+@@ -492,6 +1600,11 @@ apple_agx_thread(void *arg, wait_result_t wr_res)
  	agx_run_rtkit_handshake();
  
  	say("apple_agx: Step 3 complete\n");
@@ -1320,7 +1348,7 @@ index f0b896f..f26775b 100644
  	thread_terminate(current_thread());
  }
  
-@@ -505,7 +1590,7 @@ hakios_apple_agx_init(void)
+@@ -505,7 +1618,7 @@ hakios_apple_agx_init(void)
  		return;
  	}
  	g_agx.mode = 1;

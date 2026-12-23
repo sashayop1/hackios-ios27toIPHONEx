@@ -1,0 +1,125 @@
+diff --git a/components/metal/plugin/include/hakios-metal/command.hpp b/components/metal/plugin/include/hakios-metal/command.hpp
+index 4e952fd..cfb012d 100644
+--- a/components/metal/plugin/include/hakios-metal/command.hpp
++++ b/components/metal/plugin/include/hakios-metal/command.hpp
+@@ -467,6 +467,7 @@ private:
+     std::atomic<Status> status_{kNotEnqueued};
+     std::string error_;
+     pm4::Stream stream_;
++    std::vector<uint32_t> agxCdmWords_;
+     // a draw's own words before they join the pass (render.cpp: draw), kept from one draw to the next: made anew for
+     // every draw, each grew from nothing a word at a time -- nine allocations for a draw's 350 words, and the phone's
+     // allocator hands large frees back to the system (madvise), which the samples of a draw call showed beside them
+diff --git a/components/metal/plugin/src/command.cpp b/components/metal/plugin/src/command.cpp
+index e64a169..9043ab5 100644
+--- a/components/metal/plugin/src/command.cpp
++++ b/components/metal/plugin/src/command.cpp
+@@ -822,6 +822,41 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
+         return;
+     }
+     cb->closePass();   // the last pass's tail
++    if (!cb->agxCdmWords_.empty()) {
++        std::vector<uint32_t> agxBuf;
++        agxBuf.reserve(4 + cb->agxCdmWords_.size() + 1);
++        agxBuf.push_back(0x41475843u); /* 'AGXC' magic */
++        agxBuf.push_back(0u);
++        agxBuf.push_back(16u);         /* CDM stream starts at +16 */
++        agxBuf.push_back(0u);
++        agxBuf.insert(agxBuf.end(), cb->agxCdmWords_.begin(), cb->agxCdmWords_.end());
++        agxBuf.push_back(0x80000000u); /* G10P CDM_STREAM_TERMINATE */
++        int error = 0;
++        cb->commands_ = takeCommandBo(4 * agxBuf.size(), &error);
++        if (cb->commands_ == nullptr) {
++            cb->error_ = std::string("no memory for the AGX CDM stream: ") + strerror(error);
++            cb->finish(CommandBuffer::kError);
++            return;
++        }
++        memcpy(cb->commands_->cpu(), agxBuf.data(), 4 * agxBuf.size());
++        std::vector<std::pair<uint32_t, uint32_t>> runs = {{0u, uint32_t(agxBuf.size())}};
++        std::unique_lock<std::mutex> g(lock_);
++        if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
++        cb->status_ = CommandBuffer::kCommitted;
++        cb->faultsAtCommit_ = gpu_.faults();
++        int e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_);
++        if (e != 0) {
++            cb->error_ = std::string("the driver refused the AGX submission: ") + strerror(e);
++            idle_.push_back(std::move(cb->commands_));
++            g.unlock();
++            cb->finish(CommandBuffer::kError);
++            return;
++        }
++        cb->status_ = CommandBuffer::kScheduled;
++        inFlight_.push_back(std::move(cb));
++        changed_.notify_all();
++        return;
++    }
+     // every command buffer ends with the GPU idle: what Metal's completion promises, that the work is done
+     cb->stream_.waitMemWrites();
+     cb->stream_.waitForIdle();
+diff --git a/components/metal/plugin/src/compute.cpp b/components/metal/plugin/src/compute.cpp
+index 48eb5a2..a3547a8 100644
+--- a/components/metal/plugin/src/compute.cpp
++++ b/components/metal/plugin/src/compute.cpp
+@@ -710,6 +710,62 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
+         }
+         b = &withScratch;
+     }
++    if (queue_.gpu().chipId() == 0x10008015u && args == nullptr && groups != nullptr) {
++        /* Apple A11 G10P native CDM + USC Compute encoding:
++         *   table + 0x000: Uniform buffer (64-bit GPU VAs of bound buffers)
++         *   table + 0x400: USC Control Stream (USC_UNIFORM 0x03 + USC_SHADER 0x0f + USC_END 0x0d)
++         *   agxCdmWords_:  CDM_LAUNCH (8 words: Word0, USC_off, global[3], local[3]) */
++        uint8_t* tcpu = static_cast<uint8_t*>(table.contents());
++        const uint64_t tva = table.gpuAddress();
++        memset(tcpu, 0, compute::kTableBytes);
++        uint32_t uniHalfs = 0;
++        const size_t maxBufs = std::min<size_t>(b->buffers.size(), 32u);
++        for (size_t i = 0; i < maxBufs; i++) {
++            uint64_t bva = (b->buffers[i].buffer != nullptr) ? (b->buffers[i].buffer->gpuAddress() + b->buffers[i].offset) : 0ULL;
++            memcpy(tcpu + i * 8u, &bva, 8u);
++            if (bva != 0) uniHalfs = uint32_t((i + 1u) * 4u);
++        }
++        uint8_t* usc = tcpu + 0x400u;
++        size_t uoff = 0;
++        if (uniHalfs > 0) {
++            if (uniHalfs > 64u) uniHalfs = 64u;
++            uint64_t ucmd = 0x03ULL | (0ULL << 8) | (uint64_t(uniHalfs - 1u) << 20) | (((tva + 0x000ULL) >> 2) << 26);
++            memcpy(usc + uoff, &ucmd, 8u);
++            uoff += 8u;
++        }
++        uint32_t codeOff = uint32_t(program - 0x100000000ULL);
++        uint8_t shCmd[8] = { 0x0fu, 0x00u, 0x80u, 0xc0u, 0, 0, 0, 0 };
++        memcpy(shCmd + 4u, &codeOff, 4u);
++        memcpy(usc + uoff, shCmd, 8u);
++        uoff += 8u;
++        usc[uoff++] = 0x0du;
++        usc[uoff++] = 0x00u;
++
++        const uint32_t uscOff = uint32_t((tva + 0x400ULL) - 0x100000000ULL);
++        const uint32_t gx = std::max<uint32_t>(1u, groups[0]) * std::max<uint32_t>(1u, loc[0]);
++        const uint32_t gy = std::max<uint32_t>(1u, groups[1]) * std::max<uint32_t>(1u, loc[1]);
++        const uint32_t gz = std::max<uint32_t>(1u, groups[2]) * std::max<uint32_t>(1u, loc[2]);
++        agxCdmWords_.push_back(0x00002000u);
++        agxCdmWords_.push_back(uscOff);
++        agxCdmWords_.push_back(gx);
++        agxCdmWords_.push_back(gy);
++        agxCdmWords_.push_back(gz);
++        agxCdmWords_.push_back(std::max<uint32_t>(1u, loc[0]));
++        agxCdmWords_.push_back(std::max<uint32_t>(1u, loc[1]));
++        agxCdmWords_.push_back(std::max<uint32_t>(1u, loc[2]));
++        counts_.dispatches++;
++        for (const Binding& bb : bindings.buffers) {
++            if (bb.buffer != nullptr) use(*bb.buffer, true);
++        }
++        if (scratch != nullptr) use(*scratch, true);
++        for (size_t i = 0; i < bindings.textures.size(); i++) {
++            const Texture* t = bindings.textures[i];
++            if (t == nullptr) continue;
++            use(*t->buffer(), true);
++            keep(t->buffer());
++        }
++        return true;
++    }
+     pm4::Stream added;
+     const bool encoded = args != nullptr ? compute::encodeIndirect(added, k, args->gpuAddress() + offset, loc, *b, immediates, program, table.gpuAddress(),
+                                                                    table.contents(), &why, options)

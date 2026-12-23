@@ -270,9 +270,16 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
     out->name = ainfo.entry_point ? ainfo.entry_point : (nir->info.name ? nir->info.name : "agx_kernel");
     out->resources = copyResources(ainfo);
     const uint32_t instrlen = std::max<uint32_t>(1u, (part.info.binary_size + 127u) / 128u);
-    out->words.resize(size_t(instrlen) * 32u, 0);
+    out->words.resize(size_t(instrlen) * 32u, 0x00660066u); /* pad with G10P stop (0x66, 0x00) */
     if (part.binary && part.info.binary_size > 0) {
-        memcpy(out->words.data(), part.binary, part.info.binary_size);
+        uint8_t* dst = reinterpret_cast<uint8_t*>(out->words.data());
+        memcpy(dst, part.binary, part.info.binary_size);
+        /* Patch trailing Mesa G13G stop (0x88, 0x00) -> Apple A11 G10P stop (0x66, 0x00) */
+        if (part.info.binary_size >= 2u &&
+            dst[part.info.binary_size - 2u] == 0x88u &&
+            dst[part.info.binary_size - 1u] == 0x00u) {
+            dst[part.info.binary_size - 2u] = 0x66u;
+        }
     }
     out->kernel.words = out->words.data();
     out->kernel.numWords = uint32_t(out->words.size());
@@ -329,9 +336,16 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
     out->resources = copyResources(ainfo);
     out->iboBase = iboBase;
     const uint32_t instrlen = std::max<uint32_t>(1u, (part.info.binary_size + 127u) / 128u);
-    out->words.resize(size_t(instrlen) * 32u, 0);
+    out->words.resize(size_t(instrlen) * 32u, 0x00660066u); /* pad with G10P stop (0x66, 0x00) */
     if (part.binary && part.info.binary_size > 0) {
-        memcpy(out->words.data(), part.binary, part.info.binary_size);
+        uint8_t* dst = reinterpret_cast<uint8_t*>(out->words.data());
+        memcpy(dst, part.binary, part.info.binary_size);
+        /* Patch trailing Mesa G13G stop (0x88, 0x00) -> Apple A11 G10P stop (0x66, 0x00) */
+        if (part.info.binary_size >= 2u &&
+            dst[part.info.binary_size - 2u] == 0x88u &&
+            dst[part.info.binary_size - 1u] == 0x00u) {
+            dst[part.info.binary_size - 2u] = 0x66u;
+        }
     }
     out->stage.kind = (nir->info.stage == MESA_SHADER_VERTEX) ? uint8_t(kStageVertex) : uint8_t(kStageFragment);
     out->stage.k.words = out->words.data();
