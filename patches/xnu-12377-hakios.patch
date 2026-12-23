@@ -1,3 +1,17 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 739089d..5bcf105 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -122,6 +122,9 @@ bsd/dev/board/ssc.c	standard
+ bsd/dev/board/fastrpc.c	standard
+ bsd/dev/board/fts.c	standard
+ bsd/dev/board/ft5x06.c	standard
++bsd/dev/board/apple_touch.c	standard
++bsd/dev/board/apple_smc.c	standard
++bsd/dev/board/apple_agx.c	standard
+ bsd/dev/board/cputop.c	standard
+ bsd/dev/board/buttons.c	standard
+ bsd/dev/board/rtc.c	standard
 diff --git a/bsd/dev/board/adreno.c b/bsd/dev/board/adreno.c
 index 1ebc7a6..06d129e 100644
 --- a/bsd/dev/board/adreno.c
@@ -163,7 +177,7 @@ index 1ebc7a6..06d129e 100644
  
  	if (!gpu_kept || !gpu_recover) {
 diff --git a/bsd/dev/board/apple_agx.c b/bsd/dev/board/apple_agx.c
-index f0b896f..e6d2a84 100644
+index f0b896f..f26775b 100644
 --- a/bsd/dev/board/apple_agx.c
 +++ b/bsd/dev/board/apple_agx.c
 @@ -7,6 +7,7 @@
@@ -225,7 +239,7 @@ index f0b896f..e6d2a84 100644
  			break;
  		}
  		sleep_ms(10);
-@@ -365,6 +383,1019 @@ agx_run_rtkit_handshake(void)
+@@ -365,6 +383,1068 @@ agx_run_rtkit_handshake(void)
  	    rd(g_agx.reg0_va + AKF_I2A_CTRL_ALT));
  }
  
@@ -384,11 +398,11 @@ index f0b896f..e6d2a84 100644
 +	md[1] = (struct agx_mem_desc){ regB_fva,  (uint32_t)(regB_pa  >> 12), 0,  8, 3 }; /* RegionB: 32KB cached */
 +	md[2] = (struct agx_mem_desc){ hwA_fva,   (uint32_t)(hwA_pa   >> 12), 0,  4, 3 }; /* HwDataA: cached */
 +	md[3] = (struct agx_mem_desc){ hwB_fva,   (uint32_t)(hwB_pa   >> 12), 0,  4, 3 }; /* HwDataB: cached */
-+	md[4] = (struct agx_mem_desc){ regC_fva,  (uint32_t)(regC_pa  >> 12), 0, 16, 3 }; /* RegionC: 64KB cached */
++	md[4] = (struct agx_mem_desc){ regC_fva,  (uint32_t)(regC_pa  >> 12), 0, 16, 1 }; /* RegionC: 64KB uncached (coherent with ARM64!) */
 +	md[5] = (struct agx_mem_desc){ pwr_fva,   (uint32_t)(pwr_pa   >> 12), 0,  8, 3 }; /* PowerData: 32KB cached */
 +	md[6] = (struct agx_mem_desc){ fwSt_fva,  (uint32_t)(fwSt_pa  >> 12), 0,  4, 1 }; /* FwStatus: 16KB uncached */
 +	md[7] = (struct agx_mem_desc){ ev_fva,    (uint32_t)(ev_pa    >> 12), 0,  4, 1 }; /* EventRing: 16KB uncached */
-+	md[8] = (struct agx_mem_desc){ rings_fva, (uint32_t)(rings_pa >> 12), 0,  8, 3 }; /* PipeRings: 32KB (4 x 8KB) cached */
++	md[8] = (struct agx_mem_desc){ rings_fva, (uint32_t)(rings_pa >> 12), 0,  8, 1 }; /* PipeRings: 32KB uncached (coherent with ARM64!) */
 +
 +	/* RegionB[0..104]: 13 pairs of (channel_state_fva, channel_ring_fva).
 +	 * Channels are interleaved by priority: ch = prio*3 + {0=TA, 1=3D, 2=CL}, ch12 = DeviceControl.
@@ -787,6 +801,55 @@ index f0b896f..e6d2a84 100644
 +
 +	if (crash_rx == 0) {
 +		g_agx.gpu_ready = true;
++		/* Boot self-test: execute real AGX ISA compute shader on A11 G10P
++		 * (USC_UNIFORM 0x03 + USC_SHADER 0x0f + device_load/device_store + G10P stop 0x66)
++		 * verifying GPU reads 0x42424242 from +0x3410 and writes it to +0x3800! */
++		if (cdm_va != 0 && sgx_va != 0) {
++			static const uint32_t cdm_at_800[9] = {
++				0x00002000u, 0x00001000u,
++				1u, 1u, 1u, 1u, 1u, 1u,
++				0x80000000u,
++			};
++			uint64_t ucmd = 0x03ULL | (0ULL << 8) | (7ULL << 20) | ((0x100003400ULL >> 2) << 26);
++			uint8_t usc_uni_0f[18];
++			memcpy(usc_uni_0f + 0u, &ucmd, 8u);
++			static const uint8_t usc_0f_tail[10] = { 0x0f, 0x00, 0x80, 0xc0, 0x00, 0x20, 0x00, 0x00, 0x0d, 0x00 };
++			memcpy(usc_uni_0f + 8u, usc_0f_tail, 10u);
++			static const uint8_t shader_cp42[22] = {
++				0x05, 0x01, 0x04, 0x0d, 0x00, 0xf0, 0x12, 0x00, /* device_load.i32.x r0, u2_u3, 0 */
++				0x38, 0x00,                                     /* wait 0 */
++				0x45, 0x01, 0x00, 0x0d, 0x00, 0xf0, 0x12, 0x00, /* device_store.i32.x r0, u0_u1, 0 */
++				0x38, 0x00,                                     /* wait 0 */
++				0x66, 0x00,                                     /* G10P stop */
++			};
++			*(volatile uint32_t *)((uint8_t *)cdm_va + 0x3800u) = 0x11111111u;
++			uint64_t ubuf[3] = { 0x100003800ULL, 0x100003410ULL, 0x4242424242424242ULL };
++			memcpy((uint8_t *)cdm_va + 0x0800u, cdm_at_800, sizeof(cdm_at_800));
++			memcpy((uint8_t *)cdm_va + 0x3400u, ubuf, sizeof(ubuf));
++			memset((uint8_t *)cdm_va + 0x1000u, 0x0du, 64u);
++			memcpy((uint8_t *)cdm_va + 0x1000u, usc_uni_0f, sizeof(usc_uni_0f));
++			memset((uint8_t *)cdm_va + 0x2000u, 0, 64u);
++			memcpy((uint8_t *)cdm_va + 0x2000u, shader_cp42, sizeof(shader_cp42));
++			FlushPoC_DcacheRegion(cdm_va, PAGE_SIZE);
++			__asm__ volatile("dsb sy" ::: "memory");
++			uint32_t exp = 0x1337ce00u;
++			(void)apple_agx_submit_cl0(0x100000800ULL, 0x100000000ULL, exp);
++			bool done = false;
++			for (int t = 0; t < 40; t++) {
++				agx_drain_mbox();
++				FlushPoC_DcacheRegion(g_agx.init_va + 0x08000u + 0x1800u, 64u);
++				__asm__ volatile("dsb sy" ::: "memory");
++				if (*st_p == exp) { done = true; break; }
++				sleep_ms(1);
++			}
++			FlushPoC_DcacheRegion(cdm_va + 0x3800u, 64u);
++			__asm__ volatile("dsb sy" ::: "memory");
++			uint32_t out0 = *(volatile uint32_t *)((uint8_t *)cdm_va + 0x3800u);
++			uint32_t f0 = rd(sgx_va + 0x17040u);
++			uint32_t f1 = rd(sgx_va + 0x17044u);
++			say("apple_agx: G10P compute self-test: done=%d out=0x%08x flt=0x%08x:%08x\n",
++			    done ? 1 : 0, out0, f0, f1);
++		}
 +		say("apple_agx: Phase 2 ready (0 crashes, rx=%d) — registering HakiosGPU service!\n", rx4);
 +		HakiosGPUStart();
 +	}
@@ -1245,7 +1308,7 @@ index f0b896f..e6d2a84 100644
  static void
  apple_agx_thread(void *arg, wait_result_t wr_res)
  {
-@@ -492,6 +1523,11 @@ apple_agx_thread(void *arg, wait_result_t wr_res)
+@@ -492,6 +1572,11 @@ apple_agx_thread(void *arg, wait_result_t wr_res)
  	agx_run_rtkit_handshake();
  
  	say("apple_agx: Step 3 complete\n");
@@ -1257,7 +1320,7 @@ index f0b896f..e6d2a84 100644
  	thread_terminate(current_thread());
  }
  
-@@ -505,7 +1541,7 @@ hakios_apple_agx_init(void)
+@@ -505,7 +1590,7 @@ hakios_apple_agx_init(void)
  		return;
  	}
  	g_agx.mode = 1;
@@ -2851,3 +2914,70 @@ index f6edb05..a880812 100644
  				uint32_t v = *(volatile uint32_t *)(aop_gpio_base + p * 4u);
  				uint8_t b = (uint8_t)(v & 1u);
  				if (!gpio_snap_init) {
+diff --git a/osfmk/arm64/psci_smp.c b/osfmk/arm64/psci_smp.c
+index c5d7204..6f22479 100644
+--- a/osfmk/arm64/psci_smp.c
++++ b/osfmk/arm64/psci_smp.c
+@@ -401,6 +401,62 @@ apple_pmgr_enable_name_exact(const char *target)
+ 	}
+ }
+ 
++int hakios_apple_pmgr_enable_id(uint16_t id);
++void hakios_apple_pmgr_dump_matching(void);
++
++int
++hakios_apple_pmgr_enable_id(uint16_t id)
++{
++	return apple_pmgr_enable_id(id, 0);
++}
++
++void
++hakios_apple_pmgr_dump_matching(void)
++{
++	for (uint32_t i = 0; i < apple_pmgr_dev_count; i++) {
++		const struct apple_pmgr_device *dev = &apple_pmgr_devs[i];
++		char n[17];
++		memcpy(n, dev->name, 16);
++		n[16] = '\0';
++		if (strnstr(n, "SMC", 16) || strnstr(n, "I2C", 16) ||
++		    strnstr(n, "SPMI", 16) || strnstr(n, "PMU", 16) ||
++		    strnstr(n, "GPIO", 16)) {
++			uint64_t pa = 0;
++			vm_offset_t va = apple_pmgr_dev_va(dev, &pa);
++			uint32_t val = (va != 0) ? *(volatile uint32_t *)va : 0xdeadbeefu;
++			char line[128];
++			snprintf(line, sizeof(line), "apple_smc: PMGR id=0x%04x name=%s pa=0x%llx val=0x%08x\n",
++			    (unsigned)apple_pmgr_dev_id(dev), n, (unsigned long long)pa, val);
++			loader_log_line(line);
++		}
++	}
++}
++
++void hakios_apple_pmgr_dump_gfx(void);
++
++void
++hakios_apple_pmgr_dump_gfx(void)
++{
++	for (uint32_t i = 0; i < apple_pmgr_dev_count; i++) {
++		const struct apple_pmgr_device *dev = &apple_pmgr_devs[i];
++		char n[17];
++		memcpy(n, dev->name, 16);
++		n[16] = '\0';
++		if (strnstr(n, "GFX", 16) || strnstr(n, "SGX", 16) ||
++		    strnstr(n, "GPU", 16) || strnstr(n, "PMP", 16)) {
++			uint64_t pa = 0;
++			vm_offset_t va = apple_pmgr_dev_va(dev, &pa);
++			uint32_t val = (va != 0) ? *(volatile uint32_t *)va : 0xdeadbeefu;
++			char line[144];
++			snprintf(line, sizeof(line),
++			    "apple_agx: PMGR id=0x%04x name=%s pa=0x%llx val=0x%08x\n",
++			    (unsigned)apple_pmgr_dev_id(dev), n,
++			    (unsigned long long)pa, val);
++			loader_log_line(line);
++		}
++	}
++}
++
+ static void
+ apple_pmgr_enable_cpu(int cpu, uint32_t phys_id)
+ {
