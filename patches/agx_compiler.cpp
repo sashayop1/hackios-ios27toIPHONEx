@@ -165,6 +165,27 @@ static bool lowerAgxBufferIntr(nir_builder* b, nir_intrinsic_instr* intr, void*)
         nir_instr_remove(&intr->instr);
         return true;
     }
+    case nir_intrinsic_load_input: {
+        nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+        if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+            nir_def* bary = nir_load_barycentric_pixel(b, 32, .interp_mode = INTERP_MODE_FLAT);
+            nir_def* v = nir_load_interpolated_input(b, intr->def.num_components, intr->def.bit_size,
+                                                     bary, intr->src[0].ssa,
+                                                     .base = nir_intrinsic_base(intr),
+                                                     .component = nir_intrinsic_component(intr),
+                                                     .io_semantics = sem);
+            nir_def_rewrite_uses(&intr->def, v);
+            nir_instr_remove(&intr->instr);
+            return true;
+        } else if (b->shader->info.stage == MESA_SHADER_VERTEX) {
+            nir_def* v = nir_load_preamble(b, intr->def.num_components, intr->def.bit_size,
+                                           .base = static_cast<int>(nir_intrinsic_base(intr) * 8));
+            nir_def_rewrite_uses(&intr->def, v);
+            nir_instr_remove(&intr->instr);
+            return true;
+        }
+        return false;
+    }
     case nir_intrinsic_load_base_instance:
     case nir_intrinsic_load_base_vertex:
     case nir_intrinsic_load_first_vertex:
